@@ -6,6 +6,7 @@
 #   bash mtp-bench.sh --off           # benchmark with MTP off, then restore
 #
 # Sends a code, a JSON and a prose prompt and prints tokens/s and accepted/drafted tokens.
+# Benchmarks whichever model is running: switch first with  llm-switch qwen38  or  llm-switch qwen4.
 # Each restart reloads the model, about 2 minutes.
 set -euo pipefail
 
@@ -42,7 +43,7 @@ restart() { sudo systemctl daemon-reload && sudo systemctl restart llama-server;
 
 # set_spec N : N=0 removes the MTP flags, otherwise sets --spec-draft-n-max N
 set_spec() {
-  sudo sed -i -E 's/ --spec-type draft-mtp --spec-draft-n-max [0-9]+//' "$UNIT"
+  sudo sed -i -E 's/ --spec-type draft-mtp --spec-draft-n-max [0-9]+( --spec-draft-p-min [0-9.]+)?//' "$UNIT"
   [ "$1" = 0 ] || sudo sed -i -E "s/(--api-key \\\$\{LLAMA_API_KEY\})/\1 --spec-type draft-mtp --spec-draft-n-max $1/" "$UNIT"
   restart
 }

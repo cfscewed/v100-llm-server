@@ -2,17 +2,19 @@
 # v100-llm-setup.sh - set up a dual Tesla V100 local LLM server on Ubuntu 24.04.
 #
 # Installs, in order: NVIDIA 580 driver + CUDA 12.9 (held), the v100-power service, llama.cpp
-# built for the V100 (sm_70, Volta tensor cores), Qwen 3.8 27B + vision projector,
-# llama-server as a service, SearXNG and Open WebUI. MTP (multi-token prediction) is on by
-# default. Optional: the llm-dashboard and ARCTIC fan control.
+# built for the V100 (sm_70, Volta tensor cores), two models (Qwen 3.8 27B dense and
+# Qwen4 35B-A3B MoE) with vision projectors, llama-server as a service with llm-switch to
+# swap models, SearXNG and Open WebUI. MTP (multi-token prediction) is on by default.
+# Optional: the built-in dashboard and ARCTIC fan control.
 #
 # Works with 16 GB and 32 GB cards, PCIe or SXM2 (on an adapter board). The script reads the
-# VRAM per card and picks the model and KV cache to match:
-#   2x 16 GB  -> Q6_K weights, q4_0 KV cache, 131,072-token context
-#   2x 32 GB  -> Q8_0 weights, q8_0 KV cache, 131,072-token context
+# VRAM per card and picks the quants and KV cache to match (131,072-token context):
+#   2x 16 GB  -> Qwen 3.8 Q6_K,  Qwen4 UD-Q4_K_XL, q4_0 KV cache
+#   2x 32 GB  -> Qwen 3.8 Q8_0,  Qwen4 UD-Q6_K_XL, q8_0 KV cache
 #
 # Usage (as a normal user with sudo, NOT as root):
-#   bash v100-llm-setup.sh                      # core setup (Steps 1-6)
+#   bash v100-llm-setup.sh                      # core setup (Steps 1-6), both models
+#   bash v100-llm-setup.sh --models qwen4       # only Qwen4
 #   bash v100-llm-setup.sh --dashboard --fans   # also Steps 7 and 8
 #   bash v100-llm-setup.sh --help
 #
@@ -32,6 +34,13 @@ MODEL_REPO="${MODEL_REPO:-bartowski/Qwen3.8-27B-GGUF}"
 MODEL_FILE="${MODEL_FILE:-}"                            # empty = picked from VRAM (Q6_K or Q8_0)
 MMPROJ_REPO="${MMPROJ_REPO:-bowmanslayer/Qwen3.8-27B-GGUF}"
 MMPROJ_FILE="${MMPROJ_FILE:-mmproj-Qwen3.8-27B-f16.gguf}"   # f16, not bf16: Volta has no native bf16
+MODELS="${MODELS:-both}"                                # qwen38, qwen4 or both
+DEFAULT_MODEL="${DEFAULT_MODEL:-}"                      # which one runs after setup; empty = qwen38 if installed
+Q4_REPO="${Q4_REPO:-unsloth/Qwen4-35B-A3B-GGUF}"
+Q4_QUANT="${Q4_QUANT:-}"                                # empty = picked from VRAM (UD-Q4_K_XL or UD-Q6_K_XL)
+Q4_DIR="${Q4_DIR:-$HOME/models/Qwen4-35B-A3B}"
+Q4_MMPROJ="${Q4_MMPROJ:-mmproj-F16.gguf}"
+Q4_MTP_DRAFT="${Q4_MTP_DRAFT:-2}"                       # best on the P100 build was 2 for Qwen4
 KV_TYPE="${KV_TYPE:-}"                                  # empty = picked from VRAM (q4_0 or q8_0)
 CTX="${CTX:-131072}"
 SPLIT_MODE="${SPLIT_MODE:-layer}"                       # layer (default) or row; tensor if your build has it
@@ -57,13 +66,18 @@ Options:
   --dashboard          also install llm-dashboard on port 8080 (Step 7)
   --fans               also install the ARCTIC fan controller driver and fanctl (Step 8)
   --power WATTS        GPU power limit per card (default: the card's own default limit)
-  --model-repo REPO    Hugging Face repo for the model (default $MODEL_REPO)
-  --model-file FILE    model file in that repo (default: Q6_K on 16 GB cards, Q8_0 on 32 GB)
+  --models WHICH       qwen38, qwen4 or both (default $MODELS)
+  --default MODEL      model that runs after setup: qwen38 or qwen4 (switch any time with llm-switch)
+  --model-repo REPO    Hugging Face repo for Qwen 3.8 (default $MODEL_REPO)
+  --model-file FILE    Qwen 3.8 file in that repo (default: Q6_K on 16 GB cards, Q8_0 on 32 GB)
+  --qwen4-repo REPO    Hugging Face repo for Qwen4 (default $Q4_REPO)
+  --qwen4-quant QUANT  Qwen4 quant (default: UD-Q4_K_XL on 16 GB cards, UD-Q6_K_XL on 32 GB)
+  --qwen4-mtp-draft N  MTP tokens drafted per step for Qwen4 (default $Q4_MTP_DRAFT)
   --kv-type TYPE       KV cache type: q4_0, q8_0 or f16 (default: q4_0 on 16 GB, q8_0 on 32 GB)
   --ctx N              context length (default $CTX)
   --split MODE         llama.cpp split mode across the cards: layer or row (default $SPLIT_MODE)
-  --mtp-draft N        MTP tokens drafted per step (default $MTP_DRAFT; tune with mtp-bench.sh --sweep)
-  --no-mtp             run without MTP speculative decoding
+  --mtp-draft N        MTP tokens drafted per step for Qwen 3.8 (default $MTP_DRAFT; tune with mtp-bench.sh --sweep)
+  --no-mtp             run both models without MTP speculative decoding
   -h, --help           show this help
 EOF
 }
@@ -73,13 +87,18 @@ while [ $# -gt 0 ]; do
     --dashboard) WITH_DASHBOARD=1 ;;
     --fans) WITH_FANS=1 ;;
     --power) POWER_LIMIT="$2"; shift ;;
+    --models) MODELS="$2"; shift ;;
+    --default) DEFAULT_MODEL="$2"; shift ;;
+    --qwen4-repo) Q4_REPO="$2"; shift ;;
+    --qwen4-quant) Q4_QUANT="$2"; shift ;;
+    --qwen4-mtp-draft) Q4_MTP_DRAFT="$2"; shift ;;
     --model-repo) MODEL_REPO="$2"; shift ;;
     --model-file) MODEL_FILE="$2"; shift ;;
     --kv-type) KV_TYPE="$2"; shift ;;
     --ctx) CTX="$2"; shift ;;
     --split) SPLIT_MODE="$2"; shift ;;
     --mtp-draft) MTP_DRAFT="$2"; shift ;;
-    --no-mtp) MTP_DRAFT=0 ;;
+    --no-mtp) MTP_DRAFT=0; Q4_MTP_DRAFT=0 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1"; usage; exit 2 ;;
   esac
@@ -100,6 +119,10 @@ case "$POWER_LIMIT" in *[!0-9]*) die "--power must be a whole number of watts" ;
 case "$CTX" in ''|*[!0-9]*) die "--ctx must be a whole number" ;; esac
 case "$KV_TYPE" in ''|q4_0|q8_0|f16) ;; *) die "--kv-type must be q4_0, q8_0 or f16" ;; esac
 case "$SPLIT_MODE" in layer|row|tensor) ;; *) die "--split must be layer, row or tensor" ;; esac
+case "$MODELS" in qwen38|qwen4|both) ;; *) die "--models must be qwen38, qwen4 or both" ;; esac
+want() { [ "$MODELS" = both ] || [ "$MODELS" = "$1" ]; }
+if [ -z "$DEFAULT_MODEL" ]; then if want qwen38; then DEFAULT_MODEL=qwen38; else DEFAULT_MODEL=qwen4; fi; fi
+want "$DEFAULT_MODEL" || die "--default $DEFAULT_MODEL is not in --models $MODELS"
 
 # ---------------------------------------------------------------- preflight
 step "Checking the hardware"
@@ -155,11 +178,14 @@ ok "${#HOLD[@]} NVIDIA/CUDA packages held (CUDA 13 cannot build for the V100)"
 # ---------------------------------------------------------------- VRAM profile
 MIN_MIB=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | sort -n | head -1 | tr -d ' ')
 if [ "${MIN_MIB:-0}" -ge 30000 ]; then
-  PROFILE="32 GB cards"; : "${MODEL_FILE:=Qwen3.8-27B-Q8_0.gguf}"; : "${KV_TYPE:=q8_0}"
+  PROFILE="32 GB cards"; : "${MODEL_FILE:=Qwen3.8-27B-Q8_0.gguf}"; : "${Q4_QUANT:=UD-Q6_K_XL}"; : "${KV_TYPE:=q8_0}"
 else
-  PROFILE="16 GB cards"; : "${MODEL_FILE:=Qwen3.8-27B-Q6_K.gguf}"; : "${KV_TYPE:=q4_0}"
+  PROFILE="16 GB cards"; : "${MODEL_FILE:=Qwen3.8-27B-Q6_K.gguf}"; : "${Q4_QUANT:=UD-Q4_K_XL}"; : "${KV_TYPE:=q4_0}"
 fi
-ok "profile: $PROFILE (smallest card ${MIN_MIB} MiB) -> $MODEL_FILE, KV $KV_TYPE, context $CTX"
+ok "profile: $PROFILE (smallest card ${MIN_MIB} MiB), KV $KV_TYPE, context $CTX"
+want qwen38 && ok "  Qwen 3.8: $MODEL_FILE"
+want qwen4 && ok "  Qwen4:    $Q4_QUANT from $Q4_REPO"
+ok "  running after setup: $DEFAULT_MODEL"
 
 # NVLink (SXM2 boards) or PCIe peer-to-peer between the two cards
 if nvidia-smi nvlink -s 2>/dev/null | grep -q 'GB/s'; then
@@ -233,54 +259,105 @@ fi
 ok "llama-server built at $LLAMA_DIR/build/bin/llama-server (sm_$(built_arch))"
 
 # ---------------------------------------------------------------- Step 4: model
-step "Step 4: download the model ($MODEL_FILE)"
+step "Step 4: download the models ($MODELS)"
 pipx ensurepath >/dev/null 2>&1 || true
 export PATH="$HOME/.local/bin:$PATH"
 command -v hf >/dev/null || pipx install -q 'huggingface_hub[cli]' >/dev/null
 mkdir -p "$MODEL_DIR"
-[ -s "$MODEL_DIR/$MODEL_FILE" ] || hf download "$MODEL_REPO" --include "$MODEL_FILE" --local-dir "$MODEL_DIR"
-[ -s "$MODEL_DIR/$MMPROJ_FILE" ] || hf download "$MMPROJ_REPO" "$MMPROJ_FILE" --local-dir "$MODEL_DIR"
-[ -s "$MODEL_DIR/$MODEL_FILE" ] || die "$MODEL_FILE was not downloaded. Check the name in $MODEL_REPO on Hugging Face (--model-file)."
-ok "$(du -h "$MODEL_DIR/$MODEL_FILE" | cut -f1)  $MODEL_FILE"
-ok "$(du -h "$MODEL_DIR/$MMPROJ_FILE" | cut -f1)  $MMPROJ_FILE"
+if want qwen38; then
+  [ -s "$MODEL_DIR/$MODEL_FILE" ] || hf download "$MODEL_REPO" --include "$MODEL_FILE" --local-dir "$MODEL_DIR"
+  [ -s "$MODEL_DIR/$MMPROJ_FILE" ] || hf download "$MMPROJ_REPO" "$MMPROJ_FILE" --local-dir "$MODEL_DIR"
+  [ -s "$MODEL_DIR/$MODEL_FILE" ] || die "$MODEL_FILE was not downloaded. Check the name in $MODEL_REPO on Hugging Face (--model-file)."
+  ok "Qwen 3.8: $(du -h "$MODEL_DIR/$MODEL_FILE" | cut -f1)  $MODEL_FILE"
+  ok "Qwen 3.8: $(du -h "$MODEL_DIR/$MMPROJ_FILE" | cut -f1)  $MMPROJ_FILE"
+fi
+Q4_FILE=""
+q4_find() { find "$Q4_DIR" -name "*${1}*.gguf" ! -name 'mmproj*' 2>/dev/null | sort | head -1; }
+if want qwen4; then
+  mkdir -p "$Q4_DIR"
+  # Unsloth puts big quants in a folder per quant, split into -0000N-of-0000M parts; llama.cpp loads part 1
+  Q4_FILE=$(q4_find "$Q4_QUANT")
+  [ -n "$Q4_FILE" ] || hf download "$Q4_REPO" --include "*${Q4_QUANT}*" --local-dir "$Q4_DIR" || true
+  Q4_FILE=$(q4_find "$Q4_QUANT")
+  if [ -z "$Q4_FILE" ] && [ "$Q4_QUANT" != UD-Q4_K_XL ]; then
+    warn "$Q4_QUANT not found in $Q4_REPO; falling back to UD-Q4_K_XL"
+    Q4_QUANT=UD-Q4_K_XL
+    hf download "$Q4_REPO" --include "*${Q4_QUANT}*" --local-dir "$Q4_DIR" || true
+    Q4_FILE=$(q4_find "$Q4_QUANT")
+  fi
+  [ -n "$Q4_FILE" ] || die "No $Q4_QUANT file came down from $Q4_REPO. Check the repo and quant names on Hugging Face (--qwen4-repo, --qwen4-quant)."
+  [ -s "$Q4_DIR/$Q4_MMPROJ" ] || hf download "$Q4_REPO" "$Q4_MMPROJ" --local-dir "$Q4_DIR" \
+    || warn "no $Q4_MMPROJ in $Q4_REPO: Qwen4 will run without image input"
+  ok "Qwen4: $(du -ch "$(dirname "$Q4_FILE")"/*"${Q4_QUANT}"*.gguf | tail -1 | cut -f1)  ${Q4_FILE#"$MODEL_DIR"/}"
+fi
 
 # ---------------------------------------------------------------- Step 5: llama-server service
+# Each model's full command lives in /etc/llm-models/<name>.service. The live
+# llama-server.service is a copy of one of them; llm-switch swaps it.
 step "Step 5: llama-server service on 127.0.0.1:${LLAMA_PORT}"
 if ! sudo test -s /etc/llama-server.env; then
   echo "LLAMA_API_KEY=$(openssl rand -hex 32)" | sudo tee /etc/llama-server.env >/dev/null
   ok "new API key written to /etc/llama-server.env (root-only; never share it)"
 fi
 sudo chmod 600 /etc/llama-server.env
-write_llama_unit() {
-  local spec=""
-  [ "$MTP_DRAFT" != 0 ] && spec=" --spec-type draft-mtp --spec-draft-n-max ${MTP_DRAFT}"
-  sudo tee /etc/systemd/system/llama-server.service >/dev/null <<EOF
+sudo mkdir -p /etc/llm-models
+MTP_qwen38=$MTP_DRAFT
+MTP_qwen4=$Q4_MTP_DRAFT
+has_flag() { "$LLAMA_DIR/build/bin/llama-server" --help 2>/dev/null | grep -q -- "$1"; }
+model_args() {   # the model-specific part of the command line
+  local spec="" mtp mm="" ot=""
+  if [ "$1" = qwen38 ]; then
+    mtp=$MTP_qwen38
+    [ "$mtp" != 0 ] && spec=" --spec-type draft-mtp --spec-draft-n-max ${mtp}"
+    printf '%s' "-m ${MODEL_DIR}/${MODEL_FILE} \\
+  --mmproj ${MODEL_DIR}/${MMPROJ_FILE} \\
+  -ngl 99 -sm ${SPLIT_MODE} -fa 1 -ctk ${KV_TYPE} -ctv ${KV_TYPE} \\
+  -c ${CTX} -b 32768 -ub 2048 -np 1 \\
+  --host 127.0.0.1 --port ${LLAMA_PORT} --api-key \${LLAMA_API_KEY}${spec}"
+  else
+    mtp=$MTP_qwen4
+    if [ "$mtp" != 0 ]; then
+      spec=" --spec-type draft-mtp --spec-draft-n-max ${mtp}"
+      if has_flag --spec-draft-p-min; then spec="$spec --spec-draft-p-min 0.2"; fi
+    fi
+    if [ -s "$Q4_DIR/$Q4_MMPROJ" ]; then mm="
+  --mmproj ${Q4_DIR}/${Q4_MMPROJ} \\"; fi
+    # 16 GB cards: keep the per-layer token embeddings in system RAM to free VRAM for context
+    if [ "$PROFILE" = "16 GB cards" ]; then ot=" -ot per_layer_token_embd=CPU"; fi
+    printf '%s' "-m ${Q4_FILE} \\${mm}
+  -ngl 99 -sm ${SPLIT_MODE}${ot} -fa 1 -ctk ${KV_TYPE} -ctv ${KV_TYPE} \\
+  -c ${CTX} -b 32768 -ub 2048 -np 1 \\
+  --jinja --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 \\
+  --host 127.0.0.1 --port ${LLAMA_PORT} --api-key \${LLAMA_API_KEY}${spec}"
+  fi
+}
+model_title() { if [ "$1" = qwen38 ]; then echo "${MODEL_FILE%.gguf}"; else echo "Qwen4-35B-A3B ${Q4_QUANT}"; fi; }
+write_model_unit() {
+  sudo tee "/etc/llm-models/$1.service" >/dev/null <<UNIT
 [Unit]
-Description=llama.cpp server (${MODEL_FILE%.gguf})
+Description=llama.cpp server ($(model_title "$1"))
 After=network-online.target v100-power.service
 
 [Service]
 User=${USER}
 EnvironmentFile=/etc/llama-server.env
 ExecStart=${LLAMA_DIR}/build/bin/llama-server \\
-  -m ${MODEL_DIR}/${MODEL_FILE} \\
-  --mmproj ${MODEL_DIR}/${MMPROJ_FILE} \\
-  -ngl 99 -sm ${SPLIT_MODE} -fa 1 -ctk ${KV_TYPE} -ctv ${KV_TYPE} \\
-  -c ${CTX} -b 32768 -ub 2048 -np 1 \\
-  --host 127.0.0.1 --port ${LLAMA_PORT} --api-key \${LLAMA_API_KEY}${spec}
+  $(model_args "$1")
 Restart=on-failure
 RestartSec=10
 
 [Install]
 WantedBy=multi-user.target
-EOF
+UNIT
 }
-start_llama() {
-  write_llama_unit
+start_model() {
+  write_model_unit "$1"
+  sudo cp "/etc/llm-models/$1.service" /etc/systemd/system/llama-server.service
+  echo "$1" | sudo tee /etc/llm-models/active >/dev/null
   sudo systemctl daemon-reload
   sudo systemctl enable llama-server >/dev/null 2>&1
   sudo systemctl restart llama-server
-  printf '    waiting for the model to load (about 2 minutes) '
+  printf '    waiting for %s to load (about 2 minutes) ' "$1"
   for _ in $(seq 1 60); do
     code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $KEY" "http://127.0.0.1:${LLAMA_PORT}/v1/models" || true)
     [ "$code" = 200 ] && break
@@ -289,21 +366,67 @@ start_llama() {
   echo
   [ "${code:-}" = 200 ]
 }
-KEY=$(sudo grep -oP '^LLAMA_API_KEY=\K.*' /etc/llama-server.env)
-if ! start_llama; then
+bring_up() {   # start one model, falling back step by step until it answers
+  local m=$1 mv="MTP_$1"
+  start_model "$m" && return 0
+  if [ "$m" = qwen4 ] && sudo journalctl -u llama-server -n 80 --no-pager 2>/dev/null | grep -qiE 'unknown (model )?architecture|unknown pre-tokenizer'; then
+    warn "this llama.cpp is too old for Qwen4; updating and rebuilding (about 15 minutes)"
+    git -C "$LLAMA_DIR" pull -q
+    build_llama
+    start_model "$m" && return 0
+  fi
   if [ "$SPLIT_MODE" != layer ]; then
-    warn "llama-server did not start with -sm $SPLIT_MODE; trying the default layer split"
+    warn "$m did not start with -sm $SPLIT_MODE; trying the default layer split"
     SPLIT_MODE=layer
-    start_llama || true
+    start_model "$m" && return 0
   fi
-  if [ "${code:-}" != 200 ]; then
-    [ "$MTP_DRAFT" != 0 ] || die "llama-server did not come up. Look at: journalctl -u llama-server -n 50"
-    warn "llama-server did not start with MTP (the model file may lack the nextn heads); trying without it"
-    MTP_DRAFT=0
-    start_llama || die "llama-server did not come up. Look at: journalctl -u llama-server -n 50"
-  fi
+  [ "${!mv}" != 0 ] || die "$m did not come up. Look at: journalctl -u llama-server -n 50"
+  warn "$m did not start with MTP (the model file may lack the nextn heads); trying without it"
+  printf -v "$mv" '%s' 0
+  start_model "$m" || die "$m did not come up. Look at: journalctl -u llama-server -n 50"
+}
+KEY=$(sudo grep -oP '^LLAMA_API_KEY=\K.*' /etc/llama-server.env)
+# load-test every installed model once, ending on the default so that is what keeps running
+for m in qwen38 qwen4; do
+  want "$m" || continue
+  [ "$m" = "$DEFAULT_MODEL" ] && continue
+  bring_up "$m"
+  mv="MTP_$m"; ok "$m answers (-sm $SPLIT_MODE, MTP draft ${!mv})"
+done
+bring_up "$DEFAULT_MODEL"
+mv="MTP_$DEFAULT_MODEL"; ok "$DEFAULT_MODEL answers and stays running (-sm $SPLIT_MODE, MTP draft ${!mv})"
+# rewrite every unit with the settings that worked (a split fallback applies to all)
+for m in qwen38 qwen4; do if want "$m"; then write_model_unit "$m"; fi; done
+sudo cp "/etc/llm-models/$DEFAULT_MODEL.service" /etc/systemd/system/llama-server.service
+sudo systemctl daemon-reload
+
+# llm-switch: swap the live model
+sudo tee /usr/local/sbin/llm-switch >/dev/null <<'SWITCH'
+#!/usr/bin/env bash
+# llm-switch [MODEL] - switch llama-server to another installed model (qwen38, qwen4).
+# With no argument, lists the installed models and the active one.
+set -euo pipefail
+M=/etc/llm-models
+if [ $# -eq 0 ]; then
+  echo "installed: $(find "$M" -maxdepth 1 -name '*.service' -printf '%f\n' | sed 's/\.service$//' | sort | paste -sd' ')"
+  echo "active:    $(cat "$M/active" 2>/dev/null || echo unknown)"
+  exit 0
 fi
-if [ "$MTP_DRAFT" != 0 ]; then ok "llama-server answering, -sm $SPLIT_MODE, MTP on (drafting $MTP_DRAFT tokens)"; else ok "llama-server answering, -sm $SPLIT_MODE, MTP off"; fi
+[ -f "$M/$1.service" ] || { echo "no such model: $1 (run llm-switch to list them)"; exit 1; }
+[ "$(id -u)" -eq 0 ] || exec sudo "$0" "$@"
+cp "$M/$1.service" /etc/systemd/system/llama-server.service
+echo "$1" > "$M/active"
+if [ -f /etc/llm-dashboard.env ]; then
+  name=$(sed -n 's/^Description=llama.cpp server (\(.*\))$/\1/p' "$M/$1.service")
+  sed -i "s|^MODEL_NAME=.*|MODEL_NAME=${name}|" /etc/llm-dashboard.env
+fi
+systemctl daemon-reload
+systemctl restart llama-server
+systemctl try-restart llm-dashboard 2>/dev/null || true
+echo "switched to $1; the model takes about 2 minutes to load (journalctl -u llama-server -f)"
+SWITCH
+sudo chmod 755 /usr/local/sbin/llm-switch
+ok "llm-switch installed: 'llm-switch' lists the models, 'llm-switch qwen4' switches"
 
 # ---------------------------------------------------------------- Step 6: SearXNG and Open WebUI
 step "Step 6: Docker, SearXNG and Open WebUI"
@@ -377,7 +500,7 @@ if [ "$WITH_DASHBOARD" = 1 ]; then
 LLAMA_API_KEY=${KEY}
 LLAMA_URL=http://127.0.0.1:${LLAMA_PORT}
 SEARXNG_URL=http://127.0.0.1:${SEARXNG_PORT}
-MODEL_NAME=${MODEL_FILE%.gguf}
+MODEL_NAME=$(model_title "$DEFAULT_MODEL")
 SERVICE_UNITS=${UNITS}
 # optional energy plug (also: ${D}/.venv/bin/pip install python-kasa) and price per kWh:
 # PLUG_IP=<plug-ip>
@@ -405,7 +528,7 @@ Restart=on-failure
 [Install]
 WantedBy=multi-user.target
 EOF
-  echo "${USER} ALL=(root) NOPASSWD: /usr/bin/systemctl poweroff, /usr/bin/systemctl reboot, /usr/local/bin/llm-fans, /usr/local/bin/fanctl" \
+  echo "${USER} ALL=(root) NOPASSWD: /usr/bin/systemctl poweroff, /usr/bin/systemctl reboot, /usr/local/bin/llm-fans, /usr/local/bin/fanctl, /usr/local/sbin/llm-switch" \
     | sudo tee /etc/sudoers.d/llm-dashboard >/dev/null
   sudo chmod 440 /etc/sudoers.d/llm-dashboard
   sudo visudo -cq || { sudo rm -f /etc/sudoers.d/llm-dashboard; die "sudoers rule failed validation and was removed."; }
@@ -463,6 +586,7 @@ EOF
 [ "$WITH_DASHBOARD" = 1 ] && echo "  Dashboard:    http://${IP}:8080"
 cat <<EOF
   API key:      sudo cat /etc/llama-server.env   (keep it private)
+  Models:       llm-switch   (list)   llm-switch qwen4 / llm-switch qwen38   (switch)
   Speed test:   bash mtp-bench.sh --sweep 2 3 4   (in this repo; finds the best MTP draft on your cards)
 
 If Open WebUI has no model listed: Admin Panel > Settings > Connections, add

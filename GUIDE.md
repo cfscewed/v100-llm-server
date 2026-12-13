@@ -1,6 +1,6 @@
 # Dual Tesla V100 Local LLM Server: Setup Guide
 
-A step-by-step guide to running Qwen 3.8 27B on two Tesla V100 cards (16 GB or 32 GB) with llama.cpp, Open WebUI, local web search and a live dashboard, on Ubuntu 24.04. `v100-llm-setup.sh` does all of this for you; this guide explains each step and lets you do it by hand.
+A step-by-step guide to running Qwen 3.8 27B and Qwen4 35B-A3B on two Tesla V100 cards (16 GB or 32 GB) with llama.cpp, Open WebUI, local web search and a live dashboard, on Ubuntu 24.04. `v100-llm-setup.sh` does all of this for you; this guide explains each step and lets you do it by hand.
 
 This is the V100 port of the original dual-P100 guide in [p100-llm-server](https://github.com/cfscewed/p100-llm-server). Speed figures quoted below were measured on the P100 build; expect V100s to be faster (900 vs 732 GB/s memory bandwidth, plus tensor cores for prompt processing) and measure your own with `mtp-bench.sh`.
 
@@ -277,6 +277,70 @@ sudo systemctl daemon-reload && sudo systemctl restart llama-server
 
 If the server runs out of memory at start, change `-c 131072` to `-c 65536` in the same file and restart.
 
+## Step 5b: Add Qwen4 and switch between models
+
+Qwen4 35B-A3B is a mixture-of-experts model: 35B weights, but only about 3B are used per token, so it generates much faster than the dense Qwen 3.8 27B (46 t/s prose and 58 t/s code on the P100 build, against 34 to 44). Both run on port 8090, one at a time.
+
+**Download** Unsloth's dynamic quant: `UD-Q4_K_XL` on 2x 16 GB, `UD-Q6_K_XL` on 2x 32 GB. It comes split into parts; llama.cpp only needs the path of part 1.
+
+```bash
+mkdir -p ~/models/Qwen4-35B-A3B
+hf download unsloth/Qwen4-35B-A3B-GGUF --include '*UD-Q4_K_XL*' --local-dir ~/models/Qwen4-35B-A3B
+hf download unsloth/Qwen4-35B-A3B-GGUF mmproj-F16.gguf --local-dir ~/models/Qwen4-35B-A3B
+ls ~/models/Qwen4-35B-A3B/UD-Q4_K_XL/
+```
+
+Qwen4 needs a llama.cpp new enough to know its architecture. If the server log says `unknown model architecture`, run `git -C ~/llama.cpp pull` and rebuild (Step 3).
+
+**One unit file per model.** Keep each model's full command in `/etc/llm-models`, and copy the one you want over `llama-server.service`:
+
+```bash
+sudo mkdir -p /etc/llm-models
+sudo cp /etc/systemd/system/llama-server.service /etc/llm-models/qwen38.service
+
+Q4=$(ls ~/models/Qwen4-35B-A3B/UD-Q4_K_XL/*-00001-of-*.gguf)
+sudo tee /etc/llm-models/qwen4.service >/dev/null <<EOF
+[Unit]
+Description=llama.cpp server (Qwen4-35B-A3B UD-Q4_K_XL)
+After=network-online.target v100-power.service
+
+[Service]
+User=$USER
+EnvironmentFile=/etc/llama-server.env
+ExecStart=$HOME/llama.cpp/build/bin/llama-server \\
+  -m $Q4 \\
+  --mmproj $HOME/models/Qwen4-35B-A3B/mmproj-F16.gguf \\
+  -ngl 99 -sm layer -ot per_layer_token_embd=CPU -fa 1 -ctk q4_0 -ctv q4_0 \\
+  -c 131072 -b 32768 -ub 2048 -np 1 \\
+  --jinja --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 \\
+  --host 127.0.0.1 --port 8090 --api-key \${LLAMA_API_KEY} \\
+  --spec-type draft-mtp --spec-draft-n-max 2
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+EOF
+```
+
+| Flag | Why |
+| --- | --- |
+| `-ot per_layer_token_embd=CPU` | Keeps Qwen4's per-layer token embeddings in system RAM to free VRAM for context. Drop it on 32 GB cards |
+| `--jinja --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0` | Qwen4's chat template and its recommended sampling for thinking mode |
+| `--spec-draft-n-max 2` | Best MTP draft for Qwen4 on the P100 build; add `--spec-draft-p-min 0.2` if your build lists it in `--help` |
+
+On 32 GB cards use the `UD-Q6_K_XL` folder and `-ctk q8_0 -ctv q8_0`.
+
+**Switch** with `llm-switch`, which the setup script installs to `/usr/local/sbin`. By hand it is just:
+
+```bash
+echo qwen4 | sudo tee /etc/llm-models/active
+sudo cp /etc/llm-models/qwen4.service /etc/systemd/system/llama-server.service
+sudo systemctl daemon-reload && sudo systemctl restart llama-server
+```
+
+Open WebUI and the dashboard need no change: they talk to port 8090 whichever model is behind it. `llm-switch` also updates `MODEL_NAME` in `/etc/llm-dashboard.env` so the dashboard's Model card shows the right name.
+
 ## Step 6: Web search (SearXNG) and Open WebUI
 
 Both run in Docker. SearXNG stays on localhost; Open WebUI uses the host network so it can reach llama-server and SearXNG on 127.0.0.1, and serves the chat UI on port 3000.
@@ -455,7 +519,7 @@ docker ps --format '{{.Names}}  {{.Status}}'
 | --- | --- |
 | Services | three lines of `active` (four with the dashboard) |
 | GPUs | two Tesla V100 rows at your power limit; PCIe gen 3 under load (idle cards drop lower), width 8 or 16 |
-| Models | JSON listing your model file (a 503 means it is still loading) |
+| Models | JSON listing the running model file (a 503 means it is still loading); `llm-switch` shows which is active |
 | Chat | JSON with a short reply in `choices` |
 | Containers | `searxng` and `open-webui` both `Up` |
 
@@ -472,6 +536,7 @@ Then open `http://<server-ip>:3000`, ask a question that needs the web (for exam
 | Build killed partway | `-j` without a number; use `-j 4` |
 | Undefined `ggml_vec_dot_*` at link time | Empty object files from an interrupted build; delete them (Step 3) and rebuild |
 | API returns 503 | The model is still loading; wait about 2 minutes after a restart |
+| Qwen4 fails with `unknown model architecture` | llama.cpp is too old for Qwen4; pull and rebuild (Step 3) |
 | Service fails with an unknown `--spec-type` option | llama.cpp is too old for MTP; pull and rebuild (see MTP section) |
 | `mtp-bench.sh` shows `accepted 0/0` | The MTP flags aren't in the service file, or the model has no `nextn` heads |
 | Server won't start with `-sm row` | Go back to `-sm layer` (the script does this for you) |

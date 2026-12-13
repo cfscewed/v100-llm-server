@@ -1,6 +1,6 @@
 # v100-llm-server
 
-Run a 27B model on two used **NVIDIA Tesla V100** cards (16 GB or 32 GB, PCIe or SXM2): Qwen 3.8 27B fully on GPU with a 131,072-token context, image input, private web search, a ChatGPT-style web UI and a live dashboard on your LAN. One script sets it all up on Ubuntu 24.04.
+Run two local models on two used **NVIDIA Tesla V100** cards (16 GB or 32 GB, PCIe or SXM2): **Qwen 3.8 27B** (dense) and **Qwen4 35B-A3B** (mixture of experts), fully on GPU with a 131,072-token context, image input, private web search, a ChatGPT-style web UI and a live dashboard on your LAN. One script sets it all up on Ubuntu 24.04.
 
 > This is the V100 port of the original dual-P100 build, [p100-llm-server](https://github.com/cfscewed/p100-llm-server).
 
@@ -16,7 +16,7 @@ git clone https://github.com/cfscewed/v100-llm-server ~/v100-llm-server
 bash ~/v100-llm-server/v100-llm-setup.sh --dashboard
 ```
 
-The first run installs the NVIDIA driver and asks you to reboot. Run the same command again afterwards and it carries on. The model download is 24 to 29 GB depending on your cards, and the model takes about 2 minutes to load each time it starts.
+The first run installs the NVIDIA driver and asks you to reboot. Run the same command again afterwards and it carries on. Both models together are about 47 GB to download on 16 GB cards (more with the bigger quants on 32 GB cards), and a model takes about 2 minutes to load each time it starts. The script load-tests both, then leaves Qwen 3.8 running.
 
 When it finishes, open `http://<server-ip>:3000` for Open WebUI and `http://<server-ip>:8080` for the dashboard.
 
@@ -35,7 +35,32 @@ When it finishes, open `http://<server-ip>:3000` for Open WebUI and `http://<ser
 | Card interconnect | PCIe only | PCIe, or NVLink on SXM2 adapter boards: `--split row` is worth trying there |
 | Dashboard | separate `llm-dashboard` repo | built in: `dashboard/` folder, installed by `--dashboard` |
 
+| Models | Qwen 3.8 27B | Qwen 3.8 27B **and Qwen4 35B-A3B**, swapped with `llm-switch` |
+
 Speed figures in this README come from the P100 build. Run `bash mtp-bench.sh --sweep 2 3 4` on your V100s to get your own numbers and the best MTP draft count; please share them so the tables can be updated.
+
+## Two models: Qwen 3.8 and Qwen4
+
+| | Qwen 3.8 27B | Qwen4 35B-A3B |
+| --- | --- | --- |
+| Type | Dense: all 27B weights used for every token | Mixture of experts: about 3B of its 35B weights active per token |
+| Strength | Steadier on hard reasoning and long answers | Much faster generation; good for chat and code |
+| Quant, 2x 16 GB | Q6_K (`bartowski/Qwen3.8-27B-GGUF`) | UD-Q4_K_XL (`unsloth/Qwen4-35B-A3B-GGUF`) |
+| Quant, 2x 32 GB | Q8_0 | UD-Q6_K_XL (falls back to UD-Q4_K_XL if missing) |
+| MTP draft | 3 | 2 |
+| P100 build speed | 34 to 44 t/s with MTP | 46 t/s prose, 58 t/s code with MTP |
+
+Only one runs at a time; both use port 8090, so Open WebUI and the dashboard follow whichever is live.
+
+```bash
+llm-switch            # list installed models and the active one
+llm-switch qwen4      # switch to Qwen4 (about 2 minutes to load)
+llm-switch qwen38     # back to Qwen 3.8
+```
+
+Each model's full command line is kept in `/etc/llm-models/qwen38.service` and `/etc/llm-models/qwen4.service`; `llm-switch` copies one over `llama-server.service`, restarts it, and updates the dashboard's model name. Install just one with `--models qwen38` or `--models qwen4`, and pick the one that runs after setup with `--default`.
+
+On 16 GB cards Qwen4 runs with `-ot per_layer_token_embd=CPU`, which keeps its per-layer token embeddings in system RAM to free VRAM for context, as on the P100 build.
 
 ## Options
 
@@ -48,13 +73,18 @@ bash v100-llm-setup.sh --dashboard --fans
 | `--dashboard` | Also installs the built-in dashboard (`dashboard/`) on port 8080: chat plus live GPU, power and fan stats |
 | `--fans` | Also installs [arctic-fan-control](https://github.com/cfscewed/arctic-fan-control): driver and daemon for an ARCTIC 10-port PWM fan controller |
 | `--power WATTS` | GPU power limit per card (default: the card's own default) |
-| `--model-repo REPO` | Hugging Face repo for the model (default `bartowski/Qwen3.8-27B-GGUF`) |
-| `--model-file FILE` | Model file in that repo (default `Qwen3.8-27B-Q6_K.gguf` on 16 GB cards, `Qwen3.8-27B-Q8_0.gguf` on 32 GB) |
+| `--models WHICH` | `qwen38`, `qwen4` or `both` (default `both`) |
+| `--default MODEL` | Model that runs after setup: `qwen38` (default) or `qwen4` |
+| `--model-repo REPO` | Hugging Face repo for Qwen 3.8 (default `bartowski/Qwen3.8-27B-GGUF`) |
+| `--model-file FILE` | Qwen 3.8 file in that repo (default `Qwen3.8-27B-Q6_K.gguf` on 16 GB cards, `Qwen3.8-27B-Q8_0.gguf` on 32 GB) |
+| `--qwen4-repo REPO` | Hugging Face repo for Qwen4 (default `unsloth/Qwen4-35B-A3B-GGUF`) |
+| `--qwen4-quant QUANT` | Qwen4 quant (default `UD-Q4_K_XL` on 16 GB cards, `UD-Q6_K_XL` on 32 GB) |
+| `--qwen4-mtp-draft N` | MTP tokens drafted per step for Qwen4 (default `2`) |
 | `--kv-type TYPE` | KV cache type `q4_0`, `q8_0` or `f16` (default `q4_0` on 16 GB, `q8_0` on 32 GB) |
 | `--ctx N` | Context length (default `131072`) |
 | `--split MODE` | How the model is split across the cards: `layer` (default) or `row`. Falls back to `layer` if the server won't start |
-| `--mtp-draft N` | MTP tokens drafted per step (default `3`) |
-| `--no-mtp` | Run without MTP |
+| `--mtp-draft N` | MTP tokens drafted per step for Qwen 3.8 (default `3`) |
+| `--no-mtp` | Run both models without MTP |
 | `-h`, `--help` | Show help |
 
 The script is safe to run again: each step checks whether it is already done, so it also works for adding `--dashboard` or `--fans` later, or for changing the model or split.
@@ -68,19 +98,19 @@ The script is safe to run again: each step checks whether it is already done, so
 | 1 | NVIDIA 580 server driver and CUDA 12.9, held against upgrades | system |
 | 2 | `v100-power` service: persistence mode and power limit at boot | systemd |
 | 3 | llama.cpp built with CUDA for the V100 (`sm_70`) | `~/llama.cpp` |
-| 4 | Qwen 3.8 27B (Q6_K or Q8_0) and its vision projector | `~/models` |
-| 5 | `llama-server` service with an API key and MTP | `127.0.0.1:8090` |
+| 4 | Qwen 3.8 27B (Q6_K or Q8_0) and Qwen4 35B-A3B (UD-Q4_K_XL or UD-Q6_K_XL), each with its vision projector | `~/models`, `~/models/Qwen4-35B-A3B` |
+| 5 | `llama-server` service with an API key and MTP, a unit per model, and `llm-switch` | `127.0.0.1:8090`, `/etc/llm-models` |
 | 6 | SearXNG (web search) and Open WebUI (chat), in Docker | `127.0.0.1:8888`, port `3000` |
 | 7 | Dashboard from `dashboard/` (with `--dashboard`) | `~/llm-dashboard`, port `8080` |
 | 8 | ARCTIC fan driver via DKMS, `fanctl`, `llm-fans` (with `--fans`) | `/usr/local/bin` |
 
 ## Faster generation with MTP
 
-Qwen 3.8 was trained with built-in **multi-token prediction (MTP)** heads, and the GGUF keeps them (the `nextn` tensors in the load log). The script turns them on with `--spec-type draft-mtp --spec-draft-n-max 3`. No extra model download, and no change needed in Open WebUI, the dashboard or anything else that calls the API.
+Qwen 3.8 and Qwen4 were both trained with built-in **multi-token prediction (MTP)** heads, and the GGUFs keep them (the `nextn` tensors in the load log). The script turns them on with `--spec-type draft-mtp --spec-draft-n-max 3` for Qwen 3.8 and `2` for Qwen4. No extra model download, and no change needed in Open WebUI, the dashboard or anything else that calls the API.
 
 **How it works:** each token normally needs one full pass over all 27B weights, limited by memory bandwidth. With MTP, the small heads guess the next few tokens and the full model checks all the guesses in a single pass. Every correct guess is a token for free; a wrong one is thrown away, so the answers are exactly what you'd get without MTP. The V100's tensor cores make that checking pass cheaper than on the P100, so a draft of 4 may beat 3 on your cards: sweep it.
 
-Reference numbers from the **P100** build (tokens/s, 400-token answers), for comparison:
+Reference numbers for Qwen 3.8 from the **P100** build (tokens/s, 400-token answers), for comparison:
 
 | Prompt | MTP off | Draft 2 | Draft 3 | Draft 4 |
 | --- | --- | --- | --- | --- |
@@ -96,7 +126,7 @@ bash mtp-bench.sh --off            # compare with MTP off
 bash mtp-bench.sh --sweep 2 3 4    # try several draft counts
 ```
 
-`--off` and `--sweep` restore the service file when they finish. To change the draft count for good, re-run the setup script with `--mtp-draft N`.
+`mtp-bench.sh` measures whichever model is running, so run `llm-switch qwen4` first to tune Qwen4. `--off` and `--sweep` restore the service file when they finish. To change the draft count for good, re-run the setup script with `--mtp-draft N` or `--qwen4-mtp-draft N`.
 
 ## Hardware
 
@@ -106,7 +136,7 @@ bash mtp-bench.sh --sweep 2 3 4    # try several draft counts
 | Motherboard | Two slots that run at x8/x8 or better | e.g. a Z390 board that splits x16 to x8/x8 |
 | CPU | Any 4-thread CPU | The GPUs do the work |
 | RAM | 16 GB + 4 GB swap (32 GB for Q8_0) | Loading a 29 GB model with 16 GB RAM works but is slower |
-| Disk | 250 GB SSD | Model files take 25 to 30 GB |
+| Disk | 250 GB SSD | Both models take 47 to 60 GB |
 | PSU | 750 W 80+ Gold (850 W for SXM2 at 300 W) | Two cards at 250 W plus the system |
 | Power adapters | V100 PCIe: PCIe 8-pin to **EPS** 8-pin, like the P100 | SXM2 adapter boards vary: check the board's own plug |
 | Cooling | Case fans through the cards' heatsinks | Same as the P100; SXM2 heatsinks need strong, ducted airflow |
@@ -136,6 +166,8 @@ Log out and back in once so `docker` works without `sudo`.
 | API answers 503 | The model is still loading; wait about 2 minutes |
 | `mtp-bench.sh` shows `accepted 0/0` | MTP is off: check `grep -o -- '--spec[^$]*' /etc/systemd/system/llama-server.service`, then re-run the setup script |
 | Out of memory at start | Re-run with `--ctx 65536`, or on 32 GB cards `--kv-type q4_0` |
+| Qwen4 fails with `unknown model architecture` | llama.cpp is too old for Qwen4. The script pulls and rebuilds once on its own; otherwise `git -C ~/llama.cpp pull` and re-run the script |
+| `llm-switch` model never finishes loading | `journalctl -u llama-server -n 50`; switch back with `llm-switch qwen38` |
 | Build fails with undefined `ggml_vec_dot_*` | The script retries after deleting empty object files; if it still fails, see `~/llama.cpp/build.log` |
 | No model in Open WebUI | Admin Panel → Settings → Connections: add `http://127.0.0.1:8090/v1` with the API key |
 | SearXNG returns 403 | Set `formats: [html, json]` under `search:` in `~/searxng/settings.yml`, then `sudo docker restart searxng` |
