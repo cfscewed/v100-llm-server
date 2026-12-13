@@ -6,3 +6,4 @@ chats/
 energy.json
 state.json
 *.tmp
+tokens_by_model.json

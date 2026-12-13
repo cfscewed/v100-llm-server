@@ -21,11 +21,6 @@ button{font:inherit;cursor:pointer;color:var(--ink)}
 .fanbtns{display:flex;gap:6px;margin-top:8px}
 .fanbtns button{flex:1;padding:6px;border:1px solid var(--line);background:var(--panel);border-radius:8px;color:var(--ink)}
 .fanbtns button:hover{background:var(--hover)}
-.modelbtns{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
-.modelbtns button{flex:1;min-width:0;padding:6px;border:1px solid var(--line);background:var(--panel);border-radius:8px;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.modelbtns button:hover:not(:disabled){background:var(--hover)}
-.modelbtns button.on{border-color:var(--accent,#4c8dff);font-weight:600}
-.modelbtns button:disabled{cursor:default;opacity:.75}
 .pw button:hover{background:var(--hover)}
 .pw button.danger:hover{color:var(--hot)}
 .nav{padding:0 8px}
@@ -651,22 +646,12 @@ function drawStats(s) {
     || '<div class="row"><span>No service data</span></div>';
   const svcCard = `<div class="card"><h4>Services</h4>${svc}</div>`;
   const ml = s.model || {};
-  const mlSwitching = ml.switching || '';
-  const mlState = mlSwitching ? 'warn' : ml.state === 'ready' ? 'ok' : ml.state === 'loading' ? 'warn' : 'hot';
-  const mlLabel = mlSwitching ? 'switching' : (ml.state || 'unknown');
-  const shortName = n => n.split(/[-\s]/)[0] || n;   // "Qwen4-35B-A3B UD-Q4_K_XL" -> "Qwen4"
-  const modelBtns = (ml.models || []).length > 1
-    ? `<div class="modelbtns">${ml.models.map(m => {
-        const on = m.id === (mlSwitching || ml.active);
-        return `<button data-model="${esc(m.id)}" class="${on ? 'on' : ''}" title="${esc(m.name)}" ${on || mlSwitching ? 'disabled' : ''}>${esc(shortName(m.name))}</button>`;
-      }).join('')}</div>`
-    : '';
+  const mlState = ml.state === 'ready' ? 'ok' : ml.state === 'loading' ? 'warn' : 'hot';
   const modelCard = `<div class="card"><h4>Model</h4>
-    <div class="row"><span>${esc(ml.name || 'Model')}</span><b class="${mlState}">${esc(mlLabel)}</b></div>
+    <div class="row"><span>${esc(ml.name || 'Model')}</span><b class="${mlState}">${esc(ml.state || 'unknown')}</b></div>
     <div class="row"><span>Context in use</span><b>${ml.ctx_total ? (ml.ctx_used || 0).toLocaleString() + ' / ' + ml.ctx_total.toLocaleString() : '—'}</b></div>
     <div class="bar"><i style="width:${pct(ml.ctx_used || 0, ml.ctx_total || 0)}%"></i></div>
-    <div class="row"><span>Requests</span><b>${ml.busy || 0} of ${ml.slots || 0} busy</b></div>
-    ${modelBtns}</div>`;
+    <div class="row"><span>Requests</span><b>${ml.busy || 0} of ${ml.slots || 0} busy</b></div></div>`;
   const gpuW = s.gpus.reduce((a, g) => a + (g.power || 0), 0);
   const wall = p.watts;
   const sysCard = `<div class="card"><h4>Whole system</h4>
@@ -703,18 +688,6 @@ function drawStats(s) {
       <div class="row"><span>Last boot</span><b>${esc(s.boot?.time || '—')}</b></div>
       <div class="row"><span>Previous stop</span><b>${esc(s.boot?.prev_stop || 'Unknown')}</b></div></div>`;
 }
-
-// ---- model switch (Model card buttons, one per model in /etc/llm-models) ----
-
-$('#stats').addEventListener('click', async e => {
-  const b = e.target.closest('button[data-model]');
-  if (!b || b.disabled) return;
-  if (!confirm(`Switch to ${b.title}? The model reloads (about 2 minutes) and any answer in progress stops.`)) return;
-  b.closest('.modelbtns').querySelectorAll('button').forEach(x => x.disabled = true);
-  b.textContent = 'Switching…';
-  try { await api('/api/model/' + encodeURIComponent(b.dataset.model), {method: 'POST'}); }
-  catch (err) { showErr(err); }
-});
 
 // ---- ARCTIC case fans ----
 
@@ -862,5 +835,141 @@ $('#shutdown').onclick = () => power('shutdown');
 poll();
 setInterval(poll, 2000);
 </script>
+<!-- >>> model-switch v4 >>> -->
+<style>
+#mpick{display:inline-flex;align-items:center;gap:6px;align-self:flex-end;margin-bottom:6px;padding:3px 4px 3px 9px;
+  border:1px solid transparent;border-radius:999px;color:var(--mute,#777);font-size:13px;white-space:nowrap}
+#mpick:hover{border-color:var(--line,#ddd);background:var(--hover,rgba(0,0,0,.04))}
+#mpick select{appearance:none;-webkit-appearance:none;border:0;background:transparent;color:inherit;font:inherit;
+  cursor:pointer;outline:0;max-width:170px;field-sizing:content;padding:0 14px 0 0;
+  background-image:linear-gradient(45deg,transparent 50%,currentColor 50%),linear-gradient(135deg,currentColor 50%,transparent 50%);
+  background-position:calc(100% - 7px) 55%,calc(100% - 3px) 55%;background-size:4px 4px;background-repeat:no-repeat}
+#mpick select:disabled{cursor:progress}
+#mpick .dot{width:7px;height:7px;border-radius:50%;background:#999;flex:none}
+#mpick .dot.ready{background:#2e9b5b}
+#mpick .dot.loading{background:#d9a23a;animation:mpick 1s infinite}
+#mpick .dot.offline{background:#c94a3c}
+@keyframes mpick{50%{opacity:.3}}
+#tokmodels{margin-top:10px;padding-top:8px;border-top:1px solid var(--line,#ddd)}
+#tokmodels .tm-h{font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:var(--mute,#888);margin-bottom:4px}
+#tokmodels .tm-m{margin:6px 0 2px;font-weight:600;font-size:13px;display:flex;align-items:center;gap:6px}
+#tokmodels .tm-m i{width:6px;height:6px;border-radius:50%;background:#2e9b5b;display:inline-block}
+#tokmodels .row{font-size:12.5px}
+</style>
+<script>
+(() => {
+  const k = () => (typeof key !== 'undefined' && key) || localStorage.getItem('dashKey') || '';
+  const short = l => (l || '').replace(/-(UD-)?(I?Q\d[A-Z0-9_]*|F16|BF16|F32)$/i, '');
+  const box = document.querySelector('#compose .box') || (document.getElementById('send') || {}).parentNode;
+  if (!box) return;
+  const pick = document.createElement('span');
+  pick.id = 'mpick';
+  pick.innerHTML = '<span class="dot"></span><select aria-label="Model"></select>';
+  const send = document.getElementById('send');
+  if (send && send.parentNode === box) box.insertBefore(pick, send); else box.appendChild(pick);
+  const sel = pick.querySelector('select'), dot = pick.querySelector('.dot');
+  let current = null, models = [], switching = null;
+
+  function fill(d) {
+    if (document.activeElement === sel) return;
+    sel.innerHTML = '';
+    for (const m of models) {
+      const o = document.createElement('option');
+      o.value = m.name; o.title = m.label;
+      o.textContent = (switching === m.name ? 'Loading ' : '') + short(m.label);
+      sel.appendChild(o);
+    }
+    sel.value = switching || current || '';
+    sel.disabled = !!switching || models.length < 2;
+  }
+
+  async function load() {
+    try {
+      const r = await fetch('/api/models', {headers: {'X-Dash-Key': k()}});
+      if (!r.ok) return;
+      const d = await r.json();
+      models = d.models || []; current = d.current;
+      const st = switching ? 'loading' : (d.state || 'offline');
+      if (switching && d.current === switching && d.state === 'ready') switching = null;
+      dot.className = 'dot ' + (switching ? 'loading' : st);
+      pick.title = (d.label || 'unknown model') + ' · ' + (switching ? 'loading' : st);
+      fill(d);
+    } catch (e) {}
+  }
+
+  sel.onchange = async () => {
+    const name = sel.value, m = models.find(x => x.name === name);
+    if (!m || name === current) return;
+    if (!confirm(`Switch the model to ${m.label}?\n\nChat, the Discord bot and the agents pause for 2–10 minutes while it loads.`)) {
+      sel.value = current || ''; sel.blur(); return;
+    }
+    switching = name; sel.blur(); fill(); dot.className = 'dot loading';
+    try {
+      const r = await fetch('/api/models/' + encodeURIComponent(name), {method: 'POST', headers: {'X-Dash-Key': k()}});
+      if (!r.ok) {
+        const d = await r.json().catch(() => ({}));
+        switching = null; alert('Switch failed: ' + (d.detail || r.status));
+      }
+    } catch (e) { switching = null; alert('Switch failed: ' + e); }
+    load();
+  };
+
+  load();
+  setInterval(load, 5000);
+})();
+// ---- tokens per model: a "By model" section at the bottom of the Tokens card ----
+(() => {
+  const k = () => (typeof key !== 'undefined' && key) || localStorage.getItem('dashKey') || '';
+  const short = l => (l || '').replace(/-(UD-)?(I?Q\d[A-Z0-9_]*|F16|BF16|F32)$/i, '');
+  const fmt = n => n >= 1e6 ? (n / 1e6).toFixed(2) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(1) + 'k' : String(n || 0);
+  const esc = t => String(t).replace(/[&<>"]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'}[c]));
+  const stats = document.getElementById('stats');
+  if (!stats) return;
+  let html = '';
+
+  function build(d) {
+    if (!d.models || !d.models.length) {
+      html = '<div class="tm-h">By model</div><div class="row"><span>Counting starts with the next reply</span></div>';
+      return;
+    }
+    html = '<div class="tm-h">By model</div>' + d.models.map(m => {
+      const t = m.today.gen + m.today.prompt, w = m.week.gen + m.week.prompt, a = m.all.gen + m.all.prompt;
+      return `<div class="tm-m" title="${esc(m.label)}">${m.label === d.current ? '<i title="running"></i>' : ''}${esc(short(m.label))}</div>
+        <div class="row"><span>Today</span><b>${fmt(t)} <small>(${fmt(m.today.gen)} out)</small></b></div>
+        <div class="row"><span>7 days · all</span><b>${fmt(w)} · ${fmt(a)}</b></div>
+        <div class="row"><span>Last speed</span><b>${m.speed ? m.speed.toFixed(1) + ' tok/s' : '—'}</b></div>`;
+    }).join('');
+  }
+
+  function place() {
+    if (!html) return;
+    const cards = [...stats.querySelectorAll('.card')];
+    let card = cards.find(c => /^tokens\b/i.test((c.querySelector('h4') || {}).textContent?.trim() || ''));
+    if (!card) {                       // no Tokens card on this dashboard: add a small one after Model
+      card = stats.querySelector('#tokcard');
+      if (!card) {
+        card = document.createElement('div'); card.className = 'card'; card.id = 'tokcard';
+        card.innerHTML = '<h4>Tokens</h4>';
+        const model = cards.find(c => /^model\b/i.test((c.querySelector('h4') || {}).textContent?.trim() || ''));
+        model ? model.after(card) : stats.appendChild(card);
+      }
+    }
+    let box = card.querySelector('#tokmodels');
+    if (!box) { box = document.createElement('div'); box.id = 'tokmodels'; card.appendChild(box); }
+    if (box.innerHTML !== html) box.innerHTML = html;
+  }
+
+  async function load() {
+    try {
+      const r = await fetch('/api/tokens/models', {headers: {'X-Dash-Key': k()}});
+      if (r.ok) { build(await r.json()); place(); }
+    } catch (e) {}
+  }
+  new MutationObserver(place).observe(stats, {childList: true});
+  load();
+  setInterval(load, 15000);
+})();
+</script>
+<!-- <<< model-switch v4 <<< -->
 </body>
 </html>

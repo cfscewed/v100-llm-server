@@ -52,7 +52,7 @@ Speed figures in this README come from the P100 build. Run `bash mtp-bench.sh --
 
 Only one runs at a time; both use port 8090, so Open WebUI and the dashboard follow whichever is live.
 
-**From the dashboard:** the Model card has a button per model (Qwen3.8 / Qwen4). Click one, confirm, and the card shows *switching* until the new model has loaded.
+**From the dashboard:** pick the model in the drop-down next to Send (the same switch as on the original P100 dashboard). Confirm, and the dot turns amber until the new model has loaded. The Tokens card also shows tokens and last speed per model.
 
 **From a terminal:**
 

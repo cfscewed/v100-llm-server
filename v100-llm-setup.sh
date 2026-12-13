@@ -312,7 +312,7 @@ model_args() {   # the model-specific part of the command line
     printf '%s' "-m ${MODEL_DIR}/${MODEL_FILE} \\
   --mmproj ${MODEL_DIR}/${MMPROJ_FILE} \\
   -ngl 99 -sm ${SPLIT_MODE} -fa 1 -ctk ${KV_TYPE} -ctv ${KV_TYPE} \\
-  -c ${CTX} -b 32768 -ub 2048 -np 1 \\
+  -c ${CTX} -b 32768 -ub 2048 -np 1 --metrics \\
   --host 127.0.0.1 --port ${LLAMA_PORT} --api-key \${LLAMA_API_KEY}${spec}"
   else
     mtp=$MTP_qwen4
@@ -326,7 +326,7 @@ model_args() {   # the model-specific part of the command line
     if [ "$PROFILE" = "16 GB cards" ]; then ot=" -ot per_layer_token_embd=CPU"; fi
     printf '%s' "-m ${Q4_FILE} \\${mm}
   -ngl 99 -sm ${SPLIT_MODE}${ot} -fa 1 -ctk ${KV_TYPE} -ctv ${KV_TYPE} \\
-  -c ${CTX} -b 32768 -ub 2048 -np 1 \\
+  -c ${CTX} -b 32768 -ub 2048 -np 1 --metrics \\
   --jinja --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 \\
   --host 127.0.0.1 --port ${LLAMA_PORT} --api-key \${LLAMA_API_KEY}${spec}"
   fi

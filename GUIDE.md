@@ -339,7 +339,7 @@ sudo cp /etc/llm-models/qwen4.service /etc/systemd/system/llama-server.service
 sudo systemctl daemon-reload && sudo systemctl restart llama-server
 ```
 
-Open WebUI needs no change: it talks to port 8090 whichever model is behind it. The dashboard (Step 7) reads `/etc/llm-models` and shows a button per model on its Model card; clicking one runs `sudo -n /usr/local/sbin/llm-switch <model>`, which is why `llm-switch` is in the dashboard's sudoers rule.
+Open WebUI needs no change: it talks to port 8090 whichever model is behind it. The dashboard (Step 7) reads `/etc/llm-models` and shows a model picker next to Send; picking one runs `sudo -n /usr/local/sbin/llm-switch <model>`, which is why `llm-switch` is in the dashboard's sudoers rule.
 
 ## Step 6: Web search (SearXNG) and Open WebUI
 
@@ -392,7 +392,7 @@ A small dashboard on port 8080: a chat page plus a live status panel. It is two 
 | Services | `systemctl` state of the units you list in `SERVICE_UNITS` |
 | Fans | ARCTIC controller channels (name, Auto or a fixed %) when `fanctl` is running (Step 8), motherboard fan speeds, Max/Auto for all fans |
 | Power and cost | Optional: wall power from a TP-Link Tapo/Kasa energy plug, priced at your `ENERGY_RATE` per kWh |
-| Model switch | A button per installed model on the Model card (runs `llm-switch`) |
+| Model switch | Model picker next to Send (runs `llm-switch`), plus tokens and speed per model |
 | Controls | Restart and shutdown buttons |
 
 Copy the files out of the repository into `~/llm-dashboard` (chats are saved there), then set it up:

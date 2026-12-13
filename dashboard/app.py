@@ -16,9 +16,6 @@ Settings come from the environment (for example /etc/llm-dashboard.env, loaded b
   FAN_SCRIPT      motherboard fan command taking "max" or "auto", run with sudo -n
                   default /usr/local/bin/llm-fans if it exists (needs a sudoers rule)
   FANCTL          ARCTIC fan controller command, default /usr/local/bin/fanctl (needs a sudoers rule)
-  LLM_MODELS_DIR  one llama-server unit per model, default /etc/llm-models (written by v100-llm-setup.sh)
-  LLM_SWITCH      model switch command, default /usr/local/sbin/llm-switch (needs a sudoers rule)
-                  The Model card shows a button per model when there are two or more
                   The Fans card shows the ARCTIC channels when the fanctl daemon writes /run/fanctl/state.json
 """
 import asyncio
@@ -54,8 +51,6 @@ ENERGY_RATE = float(os.environ.get("ENERGY_RATE", "0.12"))
 FAN_SCRIPT = os.environ.get("FAN_SCRIPT", "/usr/local/bin/llm-fans" if Path("/usr/local/bin/llm-fans").exists() else "")
 FANCTL = os.environ.get("FANCTL", "/usr/local/bin/fanctl")
 ARCTIC_STATE = Path("/run/fanctl/state.json")
-MODELS_DIR = Path(os.environ.get("LLM_MODELS_DIR", "/etc/llm-models"))
-LLM_SWITCH = os.environ.get("LLM_SWITCH", "/usr/local/sbin/llm-switch")
 
 MAX_UPLOAD = 25 * 1024 * 1024   # bytes accepted per attached file
 MAX_TEXT = 300_000              # characters kept per attached file
@@ -162,40 +157,8 @@ def service_states():
     return out
 
 
-# ---------------------------------------------------------------- installed models (llm-switch)
-
-def installed_models():
-    """Models with a unit in MODELS_DIR: [{"id": "qwen4", "name": "Qwen4-35B-A3B UD-Q4_K_XL"}, ...]."""
-    out = []
-    for f in sorted(MODELS_DIR.glob("*.service")):
-        name = f.stem
-        try:
-            m = re.search(r"^Description=llama\.cpp server \((.*)\)\s*$", f.read_text(), re.M)
-            if m:
-                name = m.group(1)
-        except OSError:
-            pass
-        out.append({"id": f.stem, "name": name})
-    return out
-
-
-def active_model():
-    try:
-        return (MODELS_DIR / "active").read_text().strip()
-    except OSError:
-        return ""
-
-
-SWITCHING = {"to": "", "at": 0.0}   # set while a switch is in progress, cleared once the model answers
-
-
 async def llama_status():
-    models = installed_models()
-    active = active_model()
-    name = next((m["name"] for m in models if m["id"] == active), MODEL_NAME)
-    info = {"name": name, "state": "offline", "slots": 0, "busy": 0, "ctx_used": 0, "ctx_total": 0,
-            "models": models, "active": active,
-            "switching": SWITCHING["to"] if time.time() - SWITCHING["at"] < 600 else ""}
+    info = {"name": MODEL_NAME, "state": "offline", "slots": 0, "busy": 0, "ctx_used": 0, "ctx_total": 0}
     try:
         async with httpx.AsyncClient(timeout=2) as c:
             h = await c.get(f"{LLAMA_URL}/health", headers=llama_headers())
@@ -205,8 +168,6 @@ async def llama_status():
             if h.status_code != 200:
                 return info
             info["state"] = "ready"
-            if SWITCHING["to"] and SWITCHING["to"] == active and time.time() - SWITCHING["at"] > 5:
-                SWITCHING["to"] = info["switching"] = ""
             r = await c.get(f"{LLAMA_URL}/slots", headers=llama_headers())
             if r.status_code == 200:
                 slots = r.json()
@@ -413,20 +374,6 @@ def power(action: str, req: Request):
     return {"ok": True, "action": action}
 
 
-@app.post("/api/model/{model_id}")
-def switch_model(model_id: str, req: Request):
-    """Switches llama-server to another installed model via llm-switch (about 2 minutes to load)."""
-    require_key(req)
-    if model_id not in {m["id"] for m in installed_models()}:
-        raise HTTPException(status_code=404, detail="unknown model")
-    if model_id == active_model() and not SWITCHING["to"]:
-        return {"ok": True, "model": model_id, "already": True}
-    SWITCHING.update(to=model_id, at=time.time())
-    # in the background: llm-switch restarts llama-server, which can take a few seconds
-    subprocess.Popen(["sudo", "-n", LLM_SWITCH, model_id], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    return {"ok": True, "model": model_id}
-
-
 @app.post("/api/fans/{mode}")
 def fan_mode(mode: str, req: Request):
     require_key(req)
@@ -586,3 +533,203 @@ async def chat(req: Request):
 
     return StreamingResponse(relay(), status_code=upstream.status_code,
                              media_type=upstream.headers.get("content-type", "text/event-stream"))
+
+
+# >>> model-switch v4 >>>
+# Lists /etc/llm-models/*.service and switches llama-server between them through the
+# llm-switch root helper (sudo rule in /etc/sudoers.d/llm-dashboard). Same code as the
+# model switch on the original P100 dashboard (dashswitch_v4); v100-llm-setup.sh writes the units.
+import os as _ms_os
+import re as _ms_re
+import subprocess as _ms_sub
+from pathlib import Path as _MsPath
+
+LLM_MODELS_DIR = _MsPath(_ms_os.environ.get("LLM_MODELS_DIR", "/etc/llm-models"))
+LLM_SWITCH = _ms_os.environ.get("LLM_SWITCH", "/usr/local/sbin/llm-switch")
+LLAMA_UNIT = _MsPath(_ms_os.environ.get("LLAMA_UNIT", "/etc/systemd/system/llama-server.service"))
+_MS_NAME = _ms_re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
+
+
+def _ms_label(text):
+    m = _ms_re.search(r"(?:^|\s)(?:-m|--model)\s+(\S+)", text)
+    if not m:
+        return None
+    stem = _MsPath(m.group(1)).name
+    stem = _ms_re.sub(r"(-\d{5}-of-\d{5})?\.gguf$", "", stem)
+    return stem
+
+
+def _ms_models():
+    out = []
+    for f in sorted(LLM_MODELS_DIR.glob("*.service")):
+        name = f.stem
+        if not _MS_NAME.match(name):
+            continue
+        try:
+            label = _ms_label(f.read_text()) or name
+        except OSError:
+            continue
+        out.append({"name": name, "label": label, "path": f})
+    return out
+
+
+def _ms_current(models):
+    try:
+        live = LLAMA_UNIT.read_bytes()
+    except OSError:
+        return None, None
+    try:
+        live_label = _ms_label(live.decode(errors="replace"))
+    except Exception:
+        live_label = None
+    for m in models:
+        try:
+            if m["path"].read_bytes() == live:
+                return m["name"], live_label
+        except OSError:
+            pass
+    return None, live_label
+
+
+def _ms_sync_name(label):
+    global MODEL_NAME
+    if label:
+        MODEL_NAME = label
+
+
+@app.get("/api/models")
+async def ms_list_models(req: Request):
+    require_key(req)
+    models = _ms_models()
+    current, label = _ms_current(models)
+    _ms_sync_name(label)
+    try:
+        state = (await llama_status()).get("state", "unknown")
+    except Exception:
+        state = "unknown"
+    return {"models": [{"name": m["name"], "label": m["label"]} for m in models],
+            "current": current, "label": label, "state": state}
+
+
+@app.post("/api/models/{name}")
+def ms_switch_model(name: str, req: Request):
+    require_key(req)
+    if not _MS_NAME.match(name) or name not in {m["name"] for m in _ms_models()}:
+        raise HTTPException(status_code=404, detail="unknown model")
+    try:
+        _mstok_poll()          # credit the outgoing model's last tokens before its counters reset
+    except Exception:
+        pass
+    r = _ms_sub.run(["sudo", "-n", LLM_SWITCH, name], capture_output=True, text=True, timeout=60)
+    if r.returncode != 0:
+        raise HTTPException(status_code=500, detail=(r.stderr or r.stdout or "switch failed").strip()[:300])
+    _ms_sync_name(_ms_current(_ms_models())[1])
+    return {"ok": True, "model": name}
+
+
+try:
+    _ms_sync_name(_ms_current(_ms_models())[1])
+except Exception:
+    pass
+# ---- tokens per model: reads llama-server /metrics and credits each reading to the running model ----
+import datetime as _ms_dt
+import json as _ms_json
+import threading as _ms_thr
+import time as _ms_time
+import urllib.request as _ms_url
+
+_MSTOK_FILE = _MsPath(_ms_os.environ.get("TOKENS_BY_MODEL", str(_MsPath(__file__).with_name("tokens_by_model.json"))))
+_MSTOK_LOCK = _ms_thr.Lock()
+_MSTOK_KEEP_DAYS = 400
+
+
+def _mstok_load():
+    try:
+        return _ms_json.loads(_MSTOK_FILE.read_text())
+    except Exception:
+        return {"days": {}, "last": None, "speed": {}}
+
+
+def _mstok_metrics():
+    req = _ms_url.Request(f"{LLAMA_URL}/metrics")
+    if LLAMA_KEY:
+        req.add_header("Authorization", f"Bearer {LLAMA_KEY}")
+    with _ms_url.urlopen(req, timeout=3) as r:
+        text = r.read().decode(errors="replace")
+    vals = {}
+    for line in text.splitlines():
+        if line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) >= 2:
+            name = parts[0].split("{")[0].split(":")[-1]
+            try:
+                vals[name] = float(parts[1])
+            except ValueError:
+                pass
+    return {"prompt": vals.get("prompt_tokens_total"), "gen": vals.get("tokens_predicted_total"),
+            "secs": vals.get("tokens_predicted_seconds_total", 0.0)}
+
+
+def _mstok_poll():
+    with _MSTOK_LOCK:
+        m = _mstok_metrics()
+        if m["prompt"] is None or m["gen"] is None:
+            return
+        _, label = _ms_current(_ms_models())
+        label = label or MODEL_NAME or "unknown"
+        d = _mstok_load()
+        last = d.get("last")
+        if last and m["gen"] >= last["gen"] and m["prompt"] >= last["prompt"]:
+            dg, dp, ds = m["gen"] - last["gen"], m["prompt"] - last["prompt"], m["secs"] - last.get("secs", 0)
+        else:                      # first reading, or llama-server restarted and its counters reset
+            dg, dp, ds = (m["gen"], m["prompt"], m["secs"]) if last else (0, 0, 0)
+        day = _ms_dt.datetime.now().astimezone().strftime("%Y-%m-%d")
+        if dg or dp:
+            e = d["days"].setdefault(day, {}).setdefault(label, {"gen": 0, "prompt": 0})
+            e["gen"] += int(dg); e["prompt"] += int(dp)
+            if dg > 0 and ds > 0:
+                d.setdefault("speed", {})[label] = round(dg / ds, 1)
+        d["last"] = {**m, "model": label}
+        for old in sorted(d["days"])[:-_MSTOK_KEEP_DAYS]:
+            del d["days"][old]
+        tmp = _MSTOK_FILE.with_suffix(".tmp")
+        tmp.write_text(_ms_json.dumps(d))
+        tmp.replace(_MSTOK_FILE)
+
+
+def _mstok_loop():
+    while True:
+        try:
+            _mstok_poll()
+        except Exception:
+            pass
+        _ms_time.sleep(10)
+
+
+if not getattr(_ms_os, "_mstok_thread_started", False):
+    _ms_os._mstok_thread_started = True
+    _ms_thr.Thread(target=_mstok_loop, daemon=True, name="tokens-by-model").start()
+
+
+@app.get("/api/tokens/models")
+def ms_tokens_by_model(req: Request):
+    require_key(req)
+    d = _mstok_load()
+    today = _ms_dt.date.today()
+    week = {(today - _ms_dt.timedelta(days=i)).isoformat() for i in range(7)}
+    out = {}
+    for day, models in d.get("days", {}).items():
+        for label, v in models.items():
+            o = out.setdefault(label, {"label": label, "today": {"gen": 0, "prompt": 0},
+                                       "week": {"gen": 0, "prompt": 0}, "all": {"gen": 0, "prompt": 0}})
+            for span, on in (("today", day == today.isoformat()), ("week", day in week), ("all", True)):
+                if on:
+                    o[span]["gen"] += v["gen"]; o[span]["prompt"] += v["prompt"]
+    for label, o in out.items():
+        o["speed"] = d.get("speed", {}).get(label)
+    _, current = _ms_current(_ms_models())
+    rows = sorted(out.values(), key=lambda o: (o["label"] != current, -o["all"]["gen"] - o["all"]["prompt"]))
+    return {"current": current, "since": min(d.get("days", {}) or [None]), "models": rows}
+
+# <<< model-switch v4 <<<
