@@ -41,8 +41,8 @@ CUDA_ARCH=70                                            # Volta. Do not add 60: 
 LLAMA_PORT=8090
 WEBUI_PORT=3000
 SEARXNG_PORT=8888
-SERVER_REPO="${SERVER_REPO:-https://github.com/cfscewed/p100-llm-server}"   # this repo, for the dashboard files
-SERVER_BRANCH="${SERVER_BRANCH:-v100}"
+SERVER_REPO="${SERVER_REPO:-https://github.com/cfscewed/v100-llm-server}"   # this repo, for the dashboard files
+SERVER_BRANCH="${SERVER_BRANCH:-main}"
 SERVER_DIR="${SERVER_DIR:-$HOME/v100-llm-server}"
 FANS_REPO="https://github.com/cfscewed/arctic-fan-control"
 MTP_DRAFT="${MTP_DRAFT:-3}"                             # tokens drafted per step; 0 turns MTP off
@@ -110,7 +110,7 @@ P100S=$(lspci -nn | grep -ci '10de:15f[789]' || true)
 [ "$GPUS" -gt 0 ] || die "No NVIDIA device on the PCIe bus. Check the cards are seated and powered."
 ok "$GPUS NVIDIA PCI function(s), $V100S Tesla V100"
 [ "$V100S" -ge 2 ] || warn "Expected two Tesla V100 cards. The script continues, but the settings assume two."
-[ "$P100S" -eq 0 ] || warn "$P100S Tesla P100 also found. This build is sm_70 only; take the P100s out or use p100-llm-setup.sh on main."
+[ "$P100S" -eq 0 ] || warn "$P100S Tesla P100 also found. This build is sm_70 only; take the P100s out or use p100-llm-setup.sh from the p100-llm-server repo."
 
 # ---------------------------------------------------------------- Step 1: driver and CUDA
 # 580 is the last driver branch that supports Volta, and CUDA 12.x the last toolkit that

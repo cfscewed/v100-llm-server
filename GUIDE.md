@@ -2,7 +2,7 @@
 
 A step-by-step guide to running Qwen 3.8 27B on two Tesla V100 cards (16 GB or 32 GB) with llama.cpp, Open WebUI, local web search and a live dashboard, on Ubuntu 24.04. `v100-llm-setup.sh` does all of this for you; this guide explains each step and lets you do it by hand.
 
-This is the V100 port of the original dual-P100 guide (on the `main` branch). Speed figures quoted below were measured on the P100 build; expect V100s to be faster (900 vs 732 GB/s memory bandwidth, plus tensor cores for prompt processing) and measure your own with `mtp-bench.sh`.
+This is the V100 port of the original dual-P100 guide in [p100-llm-server](https://github.com/cfscewed/p100-llm-server). Speed figures quoted below were measured on the P100 build; expect V100s to be faster (900 vs 732 GB/s memory bandwidth, plus tensor cores for prompt processing) and measure your own with `mtp-bench.sh`.
 
 ## What you end up with
 
@@ -24,12 +24,12 @@ This repository holds the setup script, `mtp-bench.sh` and the dashboard (`dashb
 
 | Repository | What it holds | Clone to | Step |
 | --- | --- | --- | --- |
-| this repo, branch `v100` | `v100-llm-setup.sh`, `mtp-bench.sh`, `dashboard/` (`app.py`, `index.html`, sudoers example) | `~/v100-llm-server` | all, 7 |
+| this repo | `v100-llm-setup.sh`, `mtp-bench.sh`, `dashboard/` (`app.py`, `index.html`, sudoers example) | `~/v100-llm-server` | all, 7 |
 | [arctic-fan-control](https://github.com/cfscewed/arctic-fan-control) | ARCTIC driver with DKMS config, `fanctl`, `fanctl.service`, `llm-fans` | `~/arctic-fan-control` | 8 |
 
 ```bash
 sudo apt install -y git
-git clone -b v100 https://github.com/cfscewed/p100-llm-server ~/v100-llm-server
+git clone https://github.com/cfscewed/v100-llm-server ~/v100-llm-server
 git clone https://github.com/cfscewed/arctic-fan-control ~/arctic-fan-control
 ```
 

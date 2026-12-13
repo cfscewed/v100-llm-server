@@ -2,7 +2,7 @@
 
 Run a 27B model on two used **NVIDIA Tesla V100** cards (16 GB or 32 GB, PCIe or SXM2): Qwen 3.8 27B fully on GPU with a 131,072-token context, image input, private web search, a ChatGPT-style web UI and a live dashboard on your LAN. One script sets it all up on Ubuntu 24.04.
 
-> This is the V100 port of the original dual-P100 build. The P100 version stays on the `main` branch.
+> This is the V100 port of the original dual-P100 build, [p100-llm-server](https://github.com/cfscewed/p100-llm-server).
 
 ![Setup flow](LLM-Setup-Flowchart.png)
 
@@ -12,7 +12,7 @@ On a fresh Ubuntu 24.04 install, as your normal user (not root):
 
 ```bash
 sudo apt install -y git
-git clone -b v100 https://github.com/cfscewed/p100-llm-server ~/v100-llm-server
+git clone https://github.com/cfscewed/v100-llm-server ~/v100-llm-server
 bash ~/v100-llm-server/v100-llm-setup.sh --dashboard
 ```
 
