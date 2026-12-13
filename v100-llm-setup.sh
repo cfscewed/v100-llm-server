@@ -422,7 +422,6 @@ if [ -f /etc/llm-dashboard.env ]; then
 fi
 systemctl daemon-reload
 systemctl restart llama-server
-systemctl try-restart llm-dashboard 2>/dev/null || true
 echo "switched to $1; the model takes about 2 minutes to load (journalctl -u llama-server -f)"
 SWITCH
 sudo chmod 755 /usr/local/sbin/llm-switch

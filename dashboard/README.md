@@ -10,6 +10,7 @@ the steps below are only for installing it by hand.
 - GPU temperature, power and VRAM; CPU, RAM, disk, uptime; model status and context in use; systemd service states
 - Fans: ARCTIC 10-port controller channels when [arctic-fan-control](https://github.com/cfscewed/arctic-fan-control) is installed, plus motherboard fans with Max/Auto
 - Optional TP-Link Tapo/Kasa energy plug: wall power and cost at your price per kWh
+- Model switch: a button per model on the Model card (Qwen 3.8 / Qwen4), using `llm-switch` from the setup script
 - Restart and shutdown buttons
 
 ## Install
@@ -43,5 +44,7 @@ need the sudoers rule in `llm-dashboard.sudoers` (instructions inside the file).
 | `ENERGY_RATE` | `0.12` | Price per kWh for the cost figures |
 | `FAN_SCRIPT` | `/usr/local/bin/llm-fans` if present | Motherboard fan command taking `max` or `auto` |
 | `FANCTL` | `/usr/local/bin/fanctl` | ARCTIC fan command |
+| `LLM_MODELS_DIR` | `/etc/llm-models` | One llama-server unit per model; the Model card shows a button for each |
+| `LLM_SWITCH` | `/usr/local/sbin/llm-switch` | Model switch command (needs the sudoers rule) |
 
 Never commit your env file or API keys.

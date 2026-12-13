@@ -339,7 +339,7 @@ sudo cp /etc/llm-models/qwen4.service /etc/systemd/system/llama-server.service
 sudo systemctl daemon-reload && sudo systemctl restart llama-server
 ```
 
-Open WebUI and the dashboard need no change: they talk to port 8090 whichever model is behind it. `llm-switch` also updates `MODEL_NAME` in `/etc/llm-dashboard.env` so the dashboard's Model card shows the right name.
+Open WebUI needs no change: it talks to port 8090 whichever model is behind it. The dashboard (Step 7) reads `/etc/llm-models` and shows a button per model on its Model card; clicking one runs `sudo -n /usr/local/sbin/llm-switch <model>`, which is why `llm-switch` is in the dashboard's sudoers rule.
 
 ## Step 6: Web search (SearXNG) and Open WebUI
 
@@ -392,6 +392,7 @@ A small dashboard on port 8080: a chat page plus a live status panel. It is two 
 | Services | `systemctl` state of the units you list in `SERVICE_UNITS` |
 | Fans | ARCTIC controller channels (name, Auto or a fixed %) when `fanctl` is running (Step 8), motherboard fan speeds, Max/Auto for all fans |
 | Power and cost | Optional: wall power from a TP-Link Tapo/Kasa energy plug, priced at your `ENERGY_RATE` per kWh |
+| Model switch | A button per installed model on the Model card (runs `llm-switch`) |
 | Controls | Restart and shutdown buttons |
 
 Copy the files out of the repository into `~/llm-dashboard` (chats are saved there), then set it up:
@@ -438,10 +439,10 @@ sudo systemctl daemon-reload && sudo systemctl enable --now llm-dashboard
 
 Open `http://<server-ip>:8080`; the page asks once for an access key, which is your `LLAMA_API_KEY` (set `DASH_KEY` in the env file to use a different one).
 
-The restart, shutdown and fan buttons run commands with `sudo`, so they need a rule that allows exactly those commands without a password:
+The restart, shutdown, fan and model buttons run commands with `sudo`, so they need a rule that allows exactly those commands without a password:
 
 ```bash
-echo "$USER ALL=(root) NOPASSWD: /usr/bin/systemctl poweroff, /usr/bin/systemctl reboot, /usr/local/bin/llm-fans, /usr/local/bin/fanctl" \
+echo "$USER ALL=(root) NOPASSWD: /usr/bin/systemctl poweroff, /usr/bin/systemctl reboot, /usr/local/bin/llm-fans, /usr/local/bin/fanctl, /usr/local/sbin/llm-switch" \
   | sudo tee /etc/sudoers.d/llm-dashboard
 sudo chmod 440 /etc/sudoers.d/llm-dashboard && sudo visudo -c
 ```

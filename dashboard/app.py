@@ -16,6 +16,9 @@ Settings come from the environment (for example /etc/llm-dashboard.env, loaded b
   FAN_SCRIPT      motherboard fan command taking "max" or "auto", run with sudo -n
                   default /usr/local/bin/llm-fans if it exists (needs a sudoers rule)
   FANCTL          ARCTIC fan controller command, default /usr/local/bin/fanctl (needs a sudoers rule)
+  LLM_MODELS_DIR  one llama-server unit per model, default /etc/llm-models (written by v100-llm-setup.sh)
+  LLM_SWITCH      model switch command, default /usr/local/sbin/llm-switch (needs a sudoers rule)
+                  The Model card shows a button per model when there are two or more
                   The Fans card shows the ARCTIC channels when the fanctl daemon writes /run/fanctl/state.json
 """
 import asyncio
@@ -51,6 +54,8 @@ ENERGY_RATE = float(os.environ.get("ENERGY_RATE", "0.12"))
 FAN_SCRIPT = os.environ.get("FAN_SCRIPT", "/usr/local/bin/llm-fans" if Path("/usr/local/bin/llm-fans").exists() else "")
 FANCTL = os.environ.get("FANCTL", "/usr/local/bin/fanctl")
 ARCTIC_STATE = Path("/run/fanctl/state.json")
+MODELS_DIR = Path(os.environ.get("LLM_MODELS_DIR", "/etc/llm-models"))
+LLM_SWITCH = os.environ.get("LLM_SWITCH", "/usr/local/sbin/llm-switch")
 
 MAX_UPLOAD = 25 * 1024 * 1024   # bytes accepted per attached file
 MAX_TEXT = 300_000              # characters kept per attached file
@@ -157,8 +162,40 @@ def service_states():
     return out
 
 
+# ---------------------------------------------------------------- installed models (llm-switch)
+
+def installed_models():
+    """Models with a unit in MODELS_DIR: [{"id": "qwen4", "name": "Qwen4-35B-A3B UD-Q4_K_XL"}, ...]."""
+    out = []
+    for f in sorted(MODELS_DIR.glob("*.service")):
+        name = f.stem
+        try:
+            m = re.search(r"^Description=llama\.cpp server \((.*)\)\s*$", f.read_text(), re.M)
+            if m:
+                name = m.group(1)
+        except OSError:
+            pass
+        out.append({"id": f.stem, "name": name})
+    return out
+
+
+def active_model():
+    try:
+        return (MODELS_DIR / "active").read_text().strip()
+    except OSError:
+        return ""
+
+
+SWITCHING = {"to": "", "at": 0.0}   # set while a switch is in progress, cleared once the model answers
+
+
 async def llama_status():
-    info = {"name": MODEL_NAME, "state": "offline", "slots": 0, "busy": 0, "ctx_used": 0, "ctx_total": 0}
+    models = installed_models()
+    active = active_model()
+    name = next((m["name"] for m in models if m["id"] == active), MODEL_NAME)
+    info = {"name": name, "state": "offline", "slots": 0, "busy": 0, "ctx_used": 0, "ctx_total": 0,
+            "models": models, "active": active,
+            "switching": SWITCHING["to"] if time.time() - SWITCHING["at"] < 600 else ""}
     try:
         async with httpx.AsyncClient(timeout=2) as c:
             h = await c.get(f"{LLAMA_URL}/health", headers=llama_headers())
@@ -168,6 +205,8 @@ async def llama_status():
             if h.status_code != 200:
                 return info
             info["state"] = "ready"
+            if SWITCHING["to"] and SWITCHING["to"] == active and time.time() - SWITCHING["at"] > 5:
+                SWITCHING["to"] = info["switching"] = ""
             r = await c.get(f"{LLAMA_URL}/slots", headers=llama_headers())
             if r.status_code == 200:
                 slots = r.json()
@@ -372,6 +411,20 @@ def power(action: str, req: Request):
     # short delay so this reply reaches the browser first
     subprocess.Popen(["sh", "-c", f"sleep 2; sudo -n /usr/bin/systemctl {POWER_CMDS[action]}"])
     return {"ok": True, "action": action}
+
+
+@app.post("/api/model/{model_id}")
+def switch_model(model_id: str, req: Request):
+    """Switches llama-server to another installed model via llm-switch (about 2 minutes to load)."""
+    require_key(req)
+    if model_id not in {m["id"] for m in installed_models()}:
+        raise HTTPException(status_code=404, detail="unknown model")
+    if model_id == active_model() and not SWITCHING["to"]:
+        return {"ok": True, "model": model_id, "already": True}
+    SWITCHING.update(to=model_id, at=time.time())
+    # in the background: llm-switch restarts llama-server, which can take a few seconds
+    subprocess.Popen(["sudo", "-n", LLM_SWITCH, model_id], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return {"ok": True, "model": model_id}
 
 
 @app.post("/api/fans/{mode}")

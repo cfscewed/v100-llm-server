@@ -21,6 +21,11 @@ button{font:inherit;cursor:pointer;color:var(--ink)}
 .fanbtns{display:flex;gap:6px;margin-top:8px}
 .fanbtns button{flex:1;padding:6px;border:1px solid var(--line);background:var(--panel);border-radius:8px;color:var(--ink)}
 .fanbtns button:hover{background:var(--hover)}
+.modelbtns{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.modelbtns button{flex:1;min-width:0;padding:6px;border:1px solid var(--line);background:var(--panel);border-radius:8px;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.modelbtns button:hover:not(:disabled){background:var(--hover)}
+.modelbtns button.on{border-color:var(--accent,#4c8dff);font-weight:600}
+.modelbtns button:disabled{cursor:default;opacity:.75}
 .pw button:hover{background:var(--hover)}
 .pw button.danger:hover{color:var(--hot)}
 .nav{padding:0 8px}
@@ -646,12 +651,22 @@ function drawStats(s) {
     || '<div class="row"><span>No service data</span></div>';
   const svcCard = `<div class="card"><h4>Services</h4>${svc}</div>`;
   const ml = s.model || {};
-  const mlState = ml.state === 'ready' ? 'ok' : ml.state === 'loading' ? 'warn' : 'hot';
+  const mlSwitching = ml.switching || '';
+  const mlState = mlSwitching ? 'warn' : ml.state === 'ready' ? 'ok' : ml.state === 'loading' ? 'warn' : 'hot';
+  const mlLabel = mlSwitching ? 'switching' : (ml.state || 'unknown');
+  const shortName = n => n.split(/[-\s]/)[0] || n;   // "Qwen4-35B-A3B UD-Q4_K_XL" -> "Qwen4"
+  const modelBtns = (ml.models || []).length > 1
+    ? `<div class="modelbtns">${ml.models.map(m => {
+        const on = m.id === (mlSwitching || ml.active);
+        return `<button data-model="${esc(m.id)}" class="${on ? 'on' : ''}" title="${esc(m.name)}" ${on || mlSwitching ? 'disabled' : ''}>${esc(shortName(m.name))}</button>`;
+      }).join('')}</div>`
+    : '';
   const modelCard = `<div class="card"><h4>Model</h4>
-    <div class="row"><span>${esc(ml.name || 'Model')}</span><b class="${mlState}">${esc(ml.state || 'unknown')}</b></div>
+    <div class="row"><span>${esc(ml.name || 'Model')}</span><b class="${mlState}">${esc(mlLabel)}</b></div>
     <div class="row"><span>Context in use</span><b>${ml.ctx_total ? (ml.ctx_used || 0).toLocaleString() + ' / ' + ml.ctx_total.toLocaleString() : '—'}</b></div>
     <div class="bar"><i style="width:${pct(ml.ctx_used || 0, ml.ctx_total || 0)}%"></i></div>
-    <div class="row"><span>Requests</span><b>${ml.busy || 0} of ${ml.slots || 0} busy</b></div></div>`;
+    <div class="row"><span>Requests</span><b>${ml.busy || 0} of ${ml.slots || 0} busy</b></div>
+    ${modelBtns}</div>`;
   const gpuW = s.gpus.reduce((a, g) => a + (g.power || 0), 0);
   const wall = p.watts;
   const sysCard = `<div class="card"><h4>Whole system</h4>
@@ -688,6 +703,18 @@ function drawStats(s) {
       <div class="row"><span>Last boot</span><b>${esc(s.boot?.time || '—')}</b></div>
       <div class="row"><span>Previous stop</span><b>${esc(s.boot?.prev_stop || 'Unknown')}</b></div></div>`;
 }
+
+// ---- model switch (Model card buttons, one per model in /etc/llm-models) ----
+
+$('#stats').addEventListener('click', async e => {
+  const b = e.target.closest('button[data-model]');
+  if (!b || b.disabled) return;
+  if (!confirm(`Switch to ${b.title}? The model reloads (about 2 minutes) and any answer in progress stops.`)) return;
+  b.closest('.modelbtns').querySelectorAll('button').forEach(x => x.disabled = true);
+  b.textContent = 'Switching…';
+  try { await api('/api/model/' + encodeURIComponent(b.dataset.model), {method: 'POST'}); }
+  catch (err) { showErr(err); }
+});
 
 // ---- ARCTIC case fans ----
 

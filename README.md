@@ -52,6 +52,10 @@ Speed figures in this README come from the P100 build. Run `bash mtp-bench.sh --
 
 Only one runs at a time; both use port 8090, so Open WebUI and the dashboard follow whichever is live.
 
+**From the dashboard:** the Model card has a button per model (Qwen3.8 / Qwen4). Click one, confirm, and the card shows *switching* until the new model has loaded.
+
+**From a terminal:**
+
 ```bash
 llm-switch            # list installed models and the active one
 llm-switch qwen4      # switch to Qwen4 (about 2 minutes to load)
