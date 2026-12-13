@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# mtp-bench.sh - measure llama-server generation speed and MTP draft acceptance.
+# mtp-bench.sh - measure llama-server generation speed and MTP draft acceptance (V100 build).
 #
 #   bash mtp-bench.sh                 # benchmark the server as it runs now
 #   bash mtp-bench.sh --sweep 1 2 3 4 # try each MTP draft count, then restore the service file

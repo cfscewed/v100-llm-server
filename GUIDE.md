@@ -1,71 +1,75 @@
-# Dual Tesla P100 Local LLM Server: Setup Guide
+# Dual Tesla V100 Local LLM Server: Setup Guide
 
-A step-by-step guide to running Qwen 3.8 27B on two Tesla P100 16 GB cards with llama.cpp, Open WebUI and local web search, on Ubuntu 24.04.
+A step-by-step guide to running Qwen 3.8 27B on two Tesla V100 cards (16 GB or 32 GB) with llama.cpp, Open WebUI, local web search and a live dashboard, on Ubuntu 24.04. `v100-llm-setup.sh` does all of this for you; this guide explains each step and lets you do it by hand.
+
+This is the V100 port of the original dual-P100 guide (on the `main` branch). Speed figures quoted below were measured on the P100 build; expect V100s to be faster (900 vs 732 GB/s memory bandwidth, plus tensor cores for prompt processing) and measure your own with `mtp-bench.sh`.
 
 ## What you end up with
 
-One Ubuntu box that runs a 27B model fully on GPU, with a 131,072-token context, image input, web search and a ChatGPT-style web UI on your LAN. The reference build generates about 34 to 44 tokens/s with MTP turned on (about 20 without it).
+One Ubuntu box that runs a 27B model fully on GPU, with a 131,072-token context, image input, web search and a ChatGPT-style web UI on your LAN. The P100 build generated about 34 to 44 tokens/s with MTP turned on (about 20 without it); V100s should beat that.
 
 | Service | Port | What it does |
 | --- | --- | --- |
 | `llama-server` (llama.cpp) | 8090 (localhost only) | Runs the model; OpenAI-compatible API protected by an API key |
 | Open WebUI | 3000 | Chat UI for everyone on the LAN |
 | SearXNG | 8888 (localhost only) | Private meta search engine used for web answers |
-| Custom dashboard (optional) | 8080 | Chat plus live GPU, system, power and fan stats, with ARCTIC fan control |
-| `p100-power` | none | Sets the GPU power limit and persistence mode at boot |
+| Dashboard (optional) | 8080 | Chat plus live GPU, system, power and fan stats, with ARCTIC fan control |
+| `v100-power` | none | Sets the GPU power limit and persistence mode at boot |
 
 Replace `<server-ip>` in the commands below with your machine's LAN address, and run everything as a normal user with sudo.
 
 ## Get the files
 
-The optional dashboard (Step 7) and fan control (Step 8) each live in their own GitHub repository. Clone only the ones you need:
+This repository holds the setup script, `mtp-bench.sh` and the dashboard (`dashboard/`, Step 7). Fan control (Step 8) lives in its own repository; clone it only if you have the ARCTIC controller.
 
 | Repository | What it holds | Clone to | Step |
 | --- | --- | --- | --- |
-| [llm-dashboard](https://github.com/cfscewed/llm-dashboard) | `app.py`, `index.html`, sudoers example | `~/llm-dashboard` | 7 |
+| this repo, branch `v100` | `v100-llm-setup.sh`, `mtp-bench.sh`, `dashboard/` (`app.py`, `index.html`, sudoers example) | `~/v100-llm-server` | all, 7 |
 | [arctic-fan-control](https://github.com/cfscewed/arctic-fan-control) | ARCTIC driver with DKMS config, `fanctl`, `fanctl.service`, `llm-fans` | `~/arctic-fan-control` | 8 |
 
 ```bash
 sudo apt install -y git
-git clone https://github.com/cfscewed/llm-dashboard ~/llm-dashboard
+git clone -b v100 https://github.com/cfscewed/p100-llm-server ~/v100-llm-server
 git clone https://github.com/cfscewed/arctic-fan-control ~/arctic-fan-control
 ```
-
-Steps 1 to 6 need neither repository.
 
 ## Hardware
 
 The key requirement is two PCIe slots that can each run at x8 or better; the CPU barely matters because the GPUs do the generating.
 
-### Reference build
+### Suggested build
 
-| Part | Used here | Notes |
+| Part | Suggested | Notes |
 | --- | --- | --- |
-| GPUs | 2x NVIDIA Tesla P100 16 GB (PCIe) | 32 GB VRAM total; passive datacenter cards |
-| Motherboard | ASUS ROG Strix Z390-E Gaming | Two x16 slots that split to x8/x8. Avoid boards whose second slot runs at x4 |
-| CPU | LGA1151 8th/9th gen, 4 threads | Any supported chip works |
-| RAM | 16 GB plus 4 GB swap | The model sits in VRAM, so RAM has little effect on speed |
-| Disk | 250 GB SSD | Model files take about 25 GB |
-| PSU | 650 W 80+ Gold | Enough for two cards at 175 W plus the system |
-| Power adapters | 2x PCIe 8-pin to EPS 8-pin | The P100 takes a CPU-style 8-pin EPS plug, not a PCIe 8-pin |
+| GPUs | 2x NVIDIA Tesla V100, 16 GB or 32 GB | PCIe cards, or SXM2 modules on SXM2-to-PCIe adapter boards; passive datacenter cards |
+| Motherboard | e.g. ASUS ROG Strix Z390-E Gaming (the P100 reference board) | Two x16 slots that split to x8/x8. Avoid boards whose second slot runs at x4 |
+| CPU | Any 4-thread CPU | Any supported chip works |
+| RAM | 16 GB plus 4 GB swap; 32 GB for the Q8_0 model | The model sits in VRAM, so RAM has little effect on speed once loaded |
+| Disk | 250 GB SSD | Model files take 25 to 30 GB |
+| PSU | 750 W 80+ Gold; 850 W for SXM2 at 300 W | Two cards at 250 W plus the system |
+| Power adapters | V100 PCIe: 2x PCIe 8-pin to EPS 8-pin | Like the P100, the V100 PCIe takes a CPU-style 8-pin EPS plug. SXM2 adapter boards vary: use the plug the board asks for |
 | Cooling | Case fans driven by a PWM fan hub | The cards have no fans of their own (see Step 8) |
 
-The two cards talk over PCIe Gen3 x8 through the CPU; that is fine for this setup. A third, slower card (for example a GTX 1050) would drag every token down to its memory speed, so don't mix one in.
+**Which VRAM size?** With 2x 16 GB the setup is the same as the P100 build: Q6_K weights and a 4-bit KV cache. With 2x 32 GB (64 GB) the script switches to Q8_0 weights and an 8-bit KV cache, which is close to the full-precision model, and still leaves room.
+
+**PCIe or SXM2?** PCIe cards drop straight in and talk over PCIe Gen3 x8 through the CPU, which is fine with the default layer split. SXM2 modules on a dual adapter board can be linked with NVLink (about 300 GB/s between the cards instead of about 8 GB/s); then `-sm row` can pay off. Check with `nvidia-smi nvlink -s` and `nvidia-smi topo -m` (`NV1`/`NV2` between GPU0 and GPU1 means NVLink).
+
+A third, slower card (for example a GTX 1050, or a leftover P100) would drag every token down to its memory speed, so don't mix one in.
 
 ### BIOS settings
 
-- **Above 4G Decoding: Enabled.** Each P100 needs a 16 GB memory window (BAR1); without this the cards do not show up properly.
-- Re-Size BAR: leave as is. Pascal cards don't use it.
-- After boot, `sudo lspci -vv | grep -i 'region 1'` should show `[size=16G]` for each card.
+- **Above 4G Decoding: Enabled.** Each V100 needs a 16 or 32 GB memory window (BAR1); without this the cards do not show up properly.
+- Re-Size BAR: leave as is. Volta cards don't use it.
+- After boot, `sudo lspci -vv | grep -i 'region 1'` should show `[size=16G]` or `[size=32G]` for each card.
 
 ### Power
 
-- Idle draw of the whole machine is about 95 to 112 W, of which about 70 W is the two GPUs.
-- At 175 W per card the 650 W supply has headroom; the cards accept limits from 125 W up.
+- The V100 PCIe defaults to 250 W and accepts limits from 100 W up; SXM2 modules default to 300 W.
+- Generation is limited by memory bandwidth, so a cap of about 200 W per card costs little on chat speed and mostly slows long prompts. Measure with `mtp-bench.sh` before and after.
 
 ## Step 1: Ubuntu, NVIDIA driver and CUDA
 
-Install Ubuntu 24.04 (the reference build runs the HWE kernel), then the NVIDIA 580 server driver and the CUDA 12.9 toolkit, and pin them so an update can't break the build.
+Install Ubuntu 24.04, then the NVIDIA 580 server driver and the CUDA 12.9 toolkit, and pin them. For the V100 the pinning is not optional: **580 is the last driver branch that supports Volta, and CUDA 13 dropped `sm_70`**, so an unpinned upgrade leaves you with a driver that can't see the cards or a compiler that can't build for them.
 
 ```bash
 sudo apt update && sudo apt full-upgrade -y
@@ -76,7 +80,7 @@ sudo apt install -y nvidia-driver-580-server
 sudo reboot
 ```
 
-After the reboot, `nvidia-smi` should list both Tesla P100 cards. Then add NVIDIA's CUDA repository and the 12.9 toolkit:
+After the reboot, `nvidia-smi` should list both Tesla V100 cards. Then add NVIDIA's CUDA repository and the 12.9 toolkit:
 
 ```bash
 wget https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
@@ -94,44 +98,50 @@ The CUDA version printed by `nvidia-smi` follows the driver, not the toolkit; th
 
 ## Step 2: GPU power limit and persistence
 
-A small boot-time service turns on persistence mode (so the cards don't drop to idle clocks between requests) and caps each card at 175 W.
+A small boot-time service turns on persistence mode (so the cards don't drop to idle clocks between requests) and sets the power limit per card. 250 W is the V100 PCIe default; use 300 for SXM2, or lower to save power.
 
 ```bash
-sudo tee /etc/systemd/system/p100-power.service >/dev/null <<'EOF'
+# coming from a P100 build? remove the old service first
+sudo systemctl disable --now p100-power 2>/dev/null; sudo rm -f /etc/systemd/system/p100-power.service
+
+sudo tee /etc/systemd/system/v100-power.service >/dev/null <<'EOF'
 [Unit]
-Description=P100 persistence mode and power limit
+Description=V100 persistence mode and power limit
 After=multi-user.target
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/bin/nvidia-smi -pm 1
-ExecStart=/usr/bin/nvidia-smi -pl 175
+ExecStart=/usr/bin/nvidia-smi -pl 250
 
 [Install]
 WantedBy=multi-user.target
 EOF
 sudo systemctl daemon-reload
-sudo systemctl enable --now p100-power
+sudo systemctl enable --now v100-power
 nvidia-smi --query-gpu=index,persistence_mode,power.limit --format=csv
 ```
 
-You should see both cards with persistence `Enabled` and a 175 W limit. Generation speed is limited by memory bandwidth, not power, so a lower cap mostly slows long prompts.
+You should see both cards with persistence `Enabled` and a 250 W limit. Generation speed is limited by memory bandwidth, not power, so a lower cap mostly slows long prompts.
 
-## Step 3: Build llama.cpp for the P100
+## Step 3: Build llama.cpp for the V100
 
-Build llama.cpp with CUDA for compute capability 6.0 (Pascal). Use `-j 4`: a bare `-j` starts too many compilers and runs out of memory.
+Build upstream llama.cpp with CUDA for compute capability 7.0 (Volta). That turns on the tensor-core (MMA) kernels for FP16 matrix maths and flash attention that the P100 never had. Use `-j 4`: a bare `-j` starts too many compilers and runs out of memory.
 
 ```bash
 cd ~
 git clone https://github.com/ggml-org/llama.cpp
 cd llama.cpp
-cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=60 -DCMAKE_BUILD_TYPE=Release
+cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=70 -DCMAKE_BUILD_TYPE=Release
 cmake --build build --config Release -j 4
 ls build/bin/llama-server && echo built
+grep CMAKE_CUDA_ARCHITECTURES build/CMakeCache.txt    # should say 70
 ```
 
-The reference build used a P100-optimised llama.cpp fork (branch `p100-optimizations`, commit `d90ec36a3`) instead of upstream; the steps are the same. If you use a fork, check its build flags against its README.
+Build for `70` only. Adding `60` as well makes a bigger, slower build and doesn't help, because a P100 in the same box would slow every token anyway.
+
+**Coming from a P100 build?** The old `sm_60` binary only runs on a V100 by JIT-compiling at startup, and it skips the Volta tensor-core kernels. Move it aside and build again: `mv ~/llama.cpp/build ~/llama.cpp/build.sm60.bak`, then the two `cmake` lines above. The P100-optimised fork used on the P100 reference build (branch `p100-optimizations`) is tuned for Pascal; use upstream llama.cpp on the V100.
 
 **If linking fails** with undefined `ggml_vec_dot_*` symbols, an interrupted build left empty object files behind. Delete them and build again:
 
@@ -142,12 +152,19 @@ cmake --build build --config Release -j 4
 
 ## Step 4: Download the model
 
-You need two files in `~/models`: the Q6_K quant of Qwen 3.8 27B (23.9 GB) and its vision projector (under 1 GB), which lets the model read images.
+You need two files in `~/models`: a quant of Qwen 3.8 27B and its vision projector (under 1 GB), which lets the model read images. Pick the quant by VRAM:
+
+| Cards | File | Size | KV cache (Step 5) |
+| --- | --- | --- | --- |
+| 2x 16 GB | `Qwen3.8-27B-Q6_K.gguf` | 23.9 GB | `q4_0` |
+| 2x 32 GB | `Qwen3.8-27B-Q8_0.gguf` | about 29 GB | `q8_0` |
 
 | File | Hugging Face source |
 | --- | --- |
-| `Qwen3.8-27B-Q6_K.gguf` | bartowski's Qwen3.8-27B GGUF repo |
+| the model quant above | bartowski's Qwen3.8-27B GGUF repo |
 | `mmproj-Qwen3.8-27B-f16.gguf` | `bowmanslayer/Qwen3.8-27B-GGUF` |
+
+Use the **f16** projector, not a bf16 one: Volta has no native bf16 support.
 
 ```bash
 sudo apt install -y pipx && pipx ensurepath && source ~/.bashrc
@@ -155,12 +172,12 @@ pipx install 'huggingface_hub[cli]'
 mkdir -p ~/models
 
 # replace <bartowski-repo> with the repo id from Hugging Face
-hf download <bartowski-repo> --include '*Q6_K*' --local-dir ~/models
+hf download <bartowski-repo> --include '*Q6_K*' --local-dir ~/models     # 32 GB cards: '*Q8_0*'
 hf download bowmanslayer/Qwen3.8-27B-GGUF mmproj-Qwen3.8-27B-f16.gguf --local-dir ~/models
 ls -lh ~/models
 ```
 
-Q6_K fits both cards with room for the full context once the KV cache is quantised (Step 5). A larger quant will not fit in 32 GB with a long context.
+On 2x 16 GB, Q6_K fits with room for the full context once the KV cache is quantised (Step 5); a larger quant will not fit in 32 GB with a long context. On 2x 32 GB, Q8_0 with an 8-bit KV cache uses well under half of the 64 GB.
 
 ## Step 5: Run llama-server as a service
 
@@ -175,7 +192,7 @@ sudo chmod 600 /etc/llama-server.env
 sudo tee /etc/systemd/system/llama-server.service >/dev/null <<EOF
 [Unit]
 Description=llama.cpp server (Qwen3.8-27B)
-After=network-online.target p100-power.service
+After=network-online.target v100-power.service
 
 [Service]
 User=$USER
@@ -183,7 +200,7 @@ EnvironmentFile=/etc/llama-server.env
 ExecStart=$HOME/llama.cpp/build/bin/llama-server \\
   -m $HOME/models/Qwen3.8-27B-Q6_K.gguf \\
   --mmproj $HOME/models/mmproj-Qwen3.8-27B-f16.gguf \\
-  -ngl 99 -fa 1 -ctk q4_0 -ctv q4_0 \\
+  -ngl 99 -sm layer -fa 1 -ctk q4_0 -ctv q4_0 \\
   -c 131072 -b 32768 -ub 2048 -np 1 \\
   --host 127.0.0.1 --port 8090 --api-key \${LLAMA_API_KEY} \\
   --spec-type draft-mtp --spec-draft-n-max 3
@@ -200,9 +217,10 @@ journalctl -u llama-server -f     # wait for the model to finish loading, then C
 
 | Flag | Why |
 | --- | --- |
-| `-ngl 99` | Put every layer on the GPUs (split across both cards by layer) |
-| `-fa 1` | Flash attention, needed for the quantised KV cache |
-| `-ctk q4_0 -ctv q4_0` | 4-bit KV cache, so the full 131,072-token context fits |
+| `-ngl 99` | Put every layer on the GPUs |
+| `-sm layer` | Split the model across both cards by layer. With NVLink, try `-sm row` |
+| `-fa 1` | Flash attention, needed for the quantised KV cache; runs on the tensor cores on Volta |
+| `-ctk q4_0 -ctv q4_0` | 4-bit KV cache, so the full 131,072-token context fits on 2x 16 GB. On 2x 32 GB use `q8_0` (and the Q8_0 model in `-m`) |
 | `-c 131072 -b 32768 -ub 2048` | Context size and prompt batch sizes |
 | `-np 1` | One request at a time, so the whole context goes to it |
 | `--mmproj` | Vision projector, so the model can read images |
@@ -212,9 +230,9 @@ The model takes about 1 min 45 s to load. Until then the API answers 503 "Loadin
 
 ## Faster generation with MTP
 
-Qwen 3.8 was trained with **multi-token prediction (MTP)** heads, and the GGUF keeps them: they are the `nextn` tensors in the load log. Without the MTP flags llama-server loads them and ignores them; with the flags above it uses them. No extra download, and nothing changes in Open WebUI, the dashboard or anything else that calls the API.
+Qwen 3.8 was trained with **multi-token prediction (MTP)** heads, and the GGUF keeps them: they are the `nextn` tensors in the load log. Without the MTP flags llama-server loads them and ignores them; with the flags above it uses them. If the server says the file is missing, change the `-m` line to the quant you downloaded. No extra download, and nothing changes in Open WebUI, the dashboard or anything else that calls the API.
 
-**How it works:** every token normally takes one full pass over all 27B weights, and on the P100 that pass is limited by memory bandwidth. With MTP the small heads guess the next few tokens and the full model checks all the guesses in one pass, which costs about the same as generating one token. Every correct guess is a free token. A wrong guess is thrown away, so the answers are the same as without MTP.
+**How it works:** every token normally takes one full pass over all 27B weights, and that pass is limited by memory bandwidth. With MTP the small heads guess the next few tokens and the full model checks all the guesses in one pass, which costs about the same as generating one token. Every correct guess is a free token. A wrong guess is thrown away, so the answers are the same as without MTP.
 
 **Check your build supports it.** MTP needs a recent llama.cpp. You want `draft-mtp` in the first command's output and a non-zero count from the second:
 
@@ -231,7 +249,7 @@ cmake --build ~/llama.cpp/build --config Release -j 4
 sudo systemctl restart llama-server
 ```
 
-**Results on the reference build** (tokens/s, 400-token answers):
+**Results on the P100 reference build** (tokens/s, 400-token answers), as a baseline to compare your V100s against:
 
 | Prompt | MTP off | Draft 2 | **Draft 3** | Draft 4 | Accepted at 3 |
 | --- | --- | --- | --- | --- | --- |
@@ -239,12 +257,12 @@ sudo systemctl restart llama-server
 | JSON | 20.0 | 40.8 | **44.4** | 49.0 | 88% |
 | Prose | 20.0 | 34.4 | **33.8** | 30.8 | 62% |
 
-Draft 3 is the best all-round value. Draft 4 wins on JSON but wastes too many guesses on code and prose. Prompt processing drops about 5%, and VRAM barely moves (about 14.8 and 15.1 GB used of 16 GB at the full context). MTP only pays off for one request at a time, which is another reason for `-np 1`.
+On the P100, draft 3 was the best all-round value and draft 4 won only on JSON. The V100's tensor cores make the verify pass cheaper, so a higher draft count may win on your cards: sweep 2 3 4 and keep the best. Prompt processing drops about 5%, and VRAM barely moves (about 14.8 and 15.1 GB used of 16 GB at the full context). MTP only pays off for one request at a time, which is another reason for `-np 1`.
 
-**Measure it yourself** with `mtp-bench.sh` from the p100-llm-server repo:
+**Measure it yourself** with `mtp-bench.sh` from this repo:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/cfscewed/p100-llm-server/main/mtp-bench.sh -o mtp-bench.sh
+cd ~/v100-llm-server
 bash mtp-bench.sh                 # speed and acceptance as it runs now
 bash mtp-bench.sh --off           # compare with MTP off
 bash mtp-bench.sh --sweep 2 3 4   # try several draft counts
@@ -300,7 +318,7 @@ Open `http://<server-ip>:3000`, create the admin account, then in **Admin Panel 
 
 ## Step 7 (optional): Custom dashboard
 
-The reference build also runs a small dashboard on port 8080: a chat page plus a live status panel. It is two files, `app.py` (FastAPI) and `index.html`, both in the `llm-dashboard` repository (see Get the files). Open WebUI alone is enough if you don't want it.
+A small dashboard on port 8080: a chat page plus a live status panel. It is two files, `app.py` (FastAPI) and `index.html`, in this repository's `dashboard/` folder. `v100-llm-setup.sh --dashboard` does everything below. Open WebUI alone is enough if you don't want it.
 
 | Feature | Detail |
 | --- | --- |
@@ -312,9 +330,11 @@ The reference build also runs a small dashboard on port 8080: a chat page plus a
 | Power and cost | Optional: wall power from a TP-Link Tapo/Kasa energy plug, priced at your `ENERGY_RATE` per kWh |
 | Controls | Restart and shutdown buttons |
 
-With the repository cloned into `~/llm-dashboard`, set it up:
+Copy the files out of the repository into `~/llm-dashboard` (chats are saved there), then set it up:
 
 ```bash
+mkdir -p ~/llm-dashboard
+cp ~/v100-llm-server/dashboard/{app.py,index.html,llm-dashboard.sudoers} ~/llm-dashboard/
 cd ~/llm-dashboard
 python3 -m venv .venv
 .venv/bin/pip install fastapi uvicorn httpx psutil pypdf python-multipart
@@ -325,7 +345,7 @@ sudo tee /etc/llm-dashboard.env >/dev/null <<EOF
 LLAMA_API_KEY=$KEY
 LLAMA_URL=http://127.0.0.1:8090
 MODEL_NAME=Qwen3.8-27B Q6_K
-SERVICE_UNITS=llama-server,llm-dashboard,p100-power,fanctl
+SERVICE_UNITS=llama-server,llm-dashboard,v100-power,fanctl
 # optional energy plug and price per kWh:
 # PLUG_IP=<plug-ip>
 # TAPO_EMAIL=<your-tapo-login>
@@ -364,7 +384,7 @@ sudo chmod 440 /etc/sudoers.d/llm-dashboard && sudo visudo -c
 
 ## Step 8 (optional): Fan control with an ARCTIC controller
 
-P100s have no fans and are built for server airflow, so a desktop case needs fans pushing air straight through the cards' heatsinks. The reference build drives them from an ARCTIC 10-port PWM fan controller (USB ID `3904:f001`), which speeds the fans up as the hottest GPU warms. The files are in the `arctic-fan-control` repository (see Get the files).
+V100s have no fans and are built for server airflow, so a desktop case needs fans pushing air straight through the cards' heatsinks. The reference build drives them from an ARCTIC 10-port PWM fan controller (USB ID `3904:f001`), which speeds the fans up as the hottest GPU warms. The files are in the `arctic-fan-control` repository (see Get the files).
 
 | File | What it is |
 | --- | --- |
@@ -421,7 +441,7 @@ watch -n 2 nvidia-smi --query-gpu=index,temperature.gpu,power.draw,utilization.g
 Run these after setup and after every reboot or update.
 
 ```bash
-systemctl is-active p100-power llama-server docker
+systemctl is-active v100-power llama-server docker
 nvidia-smi --query-gpu=index,name,power.limit,pcie.link.gen.current,pcie.link.width.current --format=csv
 KEY=$(sudo grep -oP '^LLAMA_API_KEY=\K.*' /etc/llama-server.env)
 curl -s http://127.0.0.1:8090/v1/models -H "Authorization: Bearer $KEY" | head -c 300; echo
@@ -434,8 +454,8 @@ docker ps --format '{{.Names}}  {{.Status}}'
 | Check | Healthy result |
 | --- | --- |
 | Services | three lines of `active` (four with the dashboard) |
-| GPUs | two Tesla P100 rows at 175 W; PCIe gen 3 under load (idle cards drop lower), width 8 or 16 |
-| Models | JSON listing `Qwen3.8-27B-Q6_K.gguf` (a 503 means it is still loading) |
+| GPUs | two Tesla V100 rows at your power limit; PCIe gen 3 under load (idle cards drop lower), width 8 or 16 |
+| Models | JSON listing your model file (a 503 means it is still loading) |
 | Chat | JSON with a short reply in `choices` |
 | Containers | `searxng` and `open-webui` both `Up` |
 
@@ -446,18 +466,21 @@ Then open `http://<server-ip>:3000`, ask a question that needs the web (for exam
 | Symptom | Cause and fix |
 | --- | --- |
 | A card is missing or `nvidia-smi` errors at boot | Above 4G Decoding is off in the BIOS; turn it on |
-| Card won't power on | It was given a PCIe 8-pin plug; the P100 needs EPS 8-pin through an adapter |
+| Card won't power on | It was given a PCIe 8-pin plug; the V100 PCIe needs EPS 8-pin through an adapter |
+| `nvcc fatal: Unsupported gpu architecture 'compute_70'` | CUDA 13 is installed; it dropped Volta. Install `cuda-toolkit-12-9` and hold it (Step 1) |
+| No GPUs after a driver update | A driver newer than the 580 branch has no Volta support. Reinstall `nvidia-driver-580-server`, reboot, and hold it |
 | Build killed partway | `-j` without a number; use `-j 4` |
 | Undefined `ggml_vec_dot_*` at link time | Empty object files from an interrupted build; delete them (Step 3) and rebuild |
 | API returns 503 | The model is still loading; wait about 2 minutes after a restart |
 | Service fails with an unknown `--spec-type` option | llama.cpp is too old for MTP; pull and rebuild (see MTP section) |
 | `mtp-bench.sh` shows `accepted 0/0` | The MTP flags aren't in the service file, or the model has no `nextn` heads |
-| `-sm tensor` fails (`llama_params_fit is not implemented`) | Not supported by the build used here; the default layer split works |
+| Server won't start with `-sm row` | Go back to `-sm layer` (the script does this for you) |
+| Generation slow after moving from P100 | llama.cpp is still the `sm_60` build: check `grep CMAKE_CUDA_ARCHITECTURES ~/llama.cpp/build/CMakeCache.txt` says 70 (Step 3) |
 | Open WebUI log full of Ollama errors | Its default Ollama connection; turn it off in Connections |
 | SearXNG returns 403 | `json` missing from `search.formats` in `settings.yml` |
 | Dashboard chat returns 404 | `LLAMA_URL` not set in `/etc/llm-dashboard.env` |
 | Driver or CUDA changed after an update | Packages weren't held; re-run the `apt-mark hold` line from Step 1 |
 
-**Speed:** MTP is the biggest gain (20 to 34-44 tokens/s here). Beyond that, with the default layer split the two cards take turns, so each pass runs at one card's memory bandwidth. Tensor split in newer llama.cpp builds (with NCCL, built for `sm_60`) can raise that, provided `nvidia-smi topo -p2p r` shows `OK` between the cards. Calling llama-server directly is also faster than going through Open WebUI.
+**Speed:** MTP is the biggest gain (20 to 34-44 tokens/s on the P100 build). Beyond that, with the default layer split the two cards take turns, so each pass runs at one card's memory bandwidth (900 GB/s on the V100). Row split lets both cards work on every layer at once, which needs fast links between them: worth trying on NVLink SXM2 boards (`--split row` in the script), rarely a win over plain PCIe. Check `nvidia-smi topo -p2p r` shows `OK` between the cards. Calling llama-server directly is also faster than going through Open WebUI.
 
 **Security:** keep llama-server and SearXNG on `127.0.0.1`, keep the API key in the root-only env files, and don't port-forward these services to the internet.
