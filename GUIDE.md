@@ -45,14 +45,14 @@ The key requirement is two PCIe slots that can each run at x8 or better; the CPU
 | Motherboard | e.g. ASUS ROG Strix Z390-E Gaming (the P100 reference board) | Two x16 slots that split to x8/x8. Avoid boards whose second slot runs at x4 |
 | CPU | Any 4-thread CPU | Any supported chip works |
 | RAM | 16 GB plus 4 GB swap; 32 GB for the Q8_0 model | The model sits in VRAM, so RAM has little effect on speed once loaded |
-| Disk | 250 GB SSD | Model files take 25 to 30 GB |
+| Disk | 250 GB SSD | Both models take 62 GB (16 GB cards) or 83 GB (32 GB cards) |
 | PSU | 750 W 80+ Gold; 850 W for SXM2 at 300 W | Two cards at 250 W plus the system |
 | Power adapters | V100 PCIe: 2x PCIe 8-pin to EPS 8-pin | Like the P100, the V100 PCIe takes a CPU-style 8-pin EPS plug. SXM2 adapter boards vary: use the plug the board asks for |
 | Cooling | Case fans driven by a PWM fan hub | The cards have no fans of their own (see Step 8) |
 
-**Which VRAM size?** With 2x 16 GB the setup is the same as the P100 build: Q6_K weights and a 4-bit KV cache. With 2x 32 GB (64 GB) the script switches to Q8_0 weights and an 8-bit KV cache, which is close to the full-precision model, and still leaves room.
+**Which VRAM size?** With 2x 16 GB the script uses the same files as the P100 build: Q6_K weights and a 4-bit KV cache. With 2x 32 GB (64 GB) the script switches to Q8_0 weights and an 8-bit KV cache, which is close to the full-precision model, and still leaves room.
 
-**PCIe or SXM2?** PCIe cards drop straight in and talk over PCIe Gen3 x8 through the CPU, which is fine with the default layer split. SXM2 modules on a dual adapter board can be linked with NVLink (about 300 GB/s between the cards instead of about 8 GB/s); then `-sm row` can pay off. Check with `nvidia-smi nvlink -s` and `nvidia-smi topo -m` (`NV1`/`NV2` between GPU0 and GPU1 means NVLink).
+**PCIe or SXM2?** PCIe cards drop straight in and talk over PCIe Gen3 x8 through the CPU, which is fine with the default layer split. SXM2 modules on a dual adapter board can be linked with NVLink (about 300 GB/s between the cards instead of about 8 GB/s); then tensor split can pay off (see Speed, at the end). Check with `nvidia-smi nvlink -s` and `nvidia-smi topo -m` (`NV1`/`NV2` between GPU0 and GPU1 means NVLink).
 
 A third, slower card (for example a GTX 1050, or a leftover P100) would drag every token down to its memory speed, so don't mix one in.
 
@@ -161,7 +161,7 @@ You need two files in `~/models`: a quant of Qwen 3.8 27B and its vision project
 
 | File | Hugging Face source |
 | --- | --- |
-| the model quant above | bartowski's Qwen3.8-27B GGUF repo |
+| the model quant above | `bartowski/Qwen3.8-27B-GGUF` |
 | `mmproj-Qwen3.8-27B-f16.gguf` | `bowmanslayer/Qwen3.8-27B-GGUF` |
 
 Use the **f16** projector, not a bf16 one: Volta has no native bf16 support.
@@ -171,8 +171,7 @@ sudo apt install -y pipx && pipx ensurepath && source ~/.bashrc
 pipx install 'huggingface_hub[cli]'
 mkdir -p ~/models
 
-# replace <bartowski-repo> with the repo id from Hugging Face
-hf download <bartowski-repo> --include '*Q6_K*' --local-dir ~/models     # 32 GB cards: '*Q8_0*'
+hf download bartowski/Qwen3.8-27B-GGUF Qwen3.8-27B-Q6_K.gguf --local-dir ~/models     # 32 GB cards: Qwen3.8-27B-Q8_0.gguf
 hf download bowmanslayer/Qwen3.8-27B-GGUF mmproj-Qwen3.8-27B-f16.gguf --local-dir ~/models
 ls -lh ~/models
 ```
@@ -201,7 +200,7 @@ ExecStart=$HOME/llama.cpp/build/bin/llama-server \\
   -m $HOME/models/Qwen3.8-27B-Q6_K.gguf \\
   --mmproj $HOME/models/mmproj-Qwen3.8-27B-f16.gguf \\
   -ngl 99 -sm layer -fa 1 -ctk q4_0 -ctv q4_0 \\
-  -c 131072 -b 32768 -ub 2048 -np 1 \\
+  -c 131072 -b 32768 -ub 2048 -np 1 --metrics \\
   --host 127.0.0.1 --port 8090 --api-key \${LLAMA_API_KEY} \\
   --spec-type draft-mtp --spec-draft-n-max 3
 Restart=on-failure
@@ -218,11 +217,12 @@ journalctl -u llama-server -f     # wait for the model to finish loading, then C
 | Flag | Why |
 | --- | --- |
 | `-ngl 99` | Put every layer on the GPUs |
-| `-sm layer` | Split the model across both cards by layer. With NVLink, try `-sm row` |
+| `-sm layer` | Split the model across both cards by layer |
 | `-fa 1` | Flash attention, needed for the quantised KV cache; runs on the tensor cores on Volta |
 | `-ctk q4_0 -ctv q4_0` | 4-bit KV cache, so the full 131,072-token context fits on 2x 16 GB. On 2x 32 GB use `q8_0` (and the Q8_0 model in `-m`) |
 | `-c 131072 -b 32768 -ub 2048` | Context size and prompt batch sizes |
 | `-np 1` | One request at a time, so the whole context goes to it |
+| `--metrics` | Lets the dashboard count tokens and speed per model |
 | `--mmproj` | Vision projector, so the model can read images |
 | `--spec-type draft-mtp --spec-draft-n-max 3` | MTP: the model's built-in heads draft 3 tokens ahead (see below) |
 
@@ -249,7 +249,7 @@ cmake --build ~/llama.cpp/build --config Release -j 4
 sudo systemctl restart llama-server
 ```
 
-**Results on the P100 reference build** (tokens/s, 400-token answers), as a baseline to compare your V100s against:
+**Results on the P100 reference build** (Qwen 3.8, layer split, tokens/s, 400-token answers), as a baseline to compare your V100s against:
 
 | Prompt | MTP off | Draft 2 | **Draft 3** | Draft 4 | Accepted at 3 |
 | --- | --- | --- | --- | --- | --- |
@@ -279,13 +279,13 @@ If the server runs out of memory at start, change `-c 131072` to `-c 65536` in t
 
 ## Step 5b: Add Qwen4 and switch between models
 
-Qwen4 35B-A3B is a mixture-of-experts model: 35B weights, but only about 3B are used per token, so it generates much faster than the dense Qwen 3.8 27B (46 t/s prose and 58 t/s code on the P100 build, against 34 to 44). Both run on port 8090, one at a time.
+Qwen4 35B-A3B is a mixture-of-experts model: 35B weights, but only about 3B are used per token, so it generates faster than the dense Qwen 3.8 27B (on the P100 build, with its P100-only fork: 46 t/s prose and 58 t/s code, against 38 t/s prose). Both run on port 8090, one at a time.
 
-**Download** Unsloth's dynamic quant: `UD-Q4_K_XL` on 2x 16 GB, `UD-Q6_K_XL` on 2x 32 GB. It comes split into parts; llama.cpp only needs the path of part 1.
+**Download** Unsloth's dynamic quant: `UD-Q4_K_XL` on 2x 16 GB, `UD-Q6_K_XL` on 2x 32 GB. It comes in two files, and both are needed: part 1 holds the weights and part 2 an n-gram lookup table. Together they are 36.2 GB (UD-Q4_K_XL) or 52.2 GB (UD-Q6_K_XL). Give llama.cpp the path of part 1; it finds part 2 beside it.
 
 ```bash
 mkdir -p ~/models/Qwen4-35B-A3B
-hf download unsloth/Qwen4-35B-A3B-GGUF --include '*UD-Q4_K_XL*' --local-dir ~/models/Qwen4-35B-A3B
+hf download unsloth/Qwen4-35B-A3B-GGUF --include '*-UD-Q4_K_XL-*' --local-dir ~/models/Qwen4-35B-A3B
 hf download unsloth/Qwen4-35B-A3B-GGUF mmproj-F16.gguf --local-dir ~/models/Qwen4-35B-A3B
 ls ~/models/Qwen4-35B-A3B/UD-Q4_K_XL/
 ```
@@ -311,10 +311,10 @@ ExecStart=$HOME/llama.cpp/build/bin/llama-server \\
   -m $Q4 \\
   --mmproj $HOME/models/Qwen4-35B-A3B/mmproj-F16.gguf \\
   -ngl 99 -sm layer -ot per_layer_token_embd=CPU -fa 1 -ctk q4_0 -ctv q4_0 \\
-  -c 131072 -b 32768 -ub 2048 -np 1 \\
+  -c 131072 -b 32768 -ub 2048 -np 1 --metrics \\
   --jinja --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 \\
   --host 127.0.0.1 --port 8090 --api-key \${LLAMA_API_KEY} \\
-  --spec-type draft-mtp --spec-draft-n-max 2
+  --spec-type draft-mtp --spec-draft-n-max 2 --spec-draft-p-min 0.2
 Restart=on-failure
 RestartSec=10
 
@@ -325,9 +325,9 @@ EOF
 
 | Flag | Why |
 | --- | --- |
-| `-ot per_layer_token_embd=CPU` | Keeps Qwen4's per-layer token embeddings in system RAM to free VRAM for context. Drop it on 32 GB cards |
+| `-ot per_layer_token_embd=CPU` | Keeps Qwen4's n-gram table off the cards. llama.cpp reads its rows from disk as they are needed, so it doesn't have to fit in RAM either |
 | `--jinja --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0` | Qwen4's chat template and its recommended sampling for thinking mode |
-| `--spec-draft-n-max 2` | Best MTP draft for Qwen4 on the P100 build; add `--spec-draft-p-min 0.2` if your build lists it in `--help` |
+| `--spec-draft-n-max 2 --spec-draft-p-min 0.2` | Best MTP draft for Qwen4 on the P100 build; `p-min` stops drafting when the model is unsure |
 
 On 32 GB cards use the `UD-Q6_K_XL` folder and `-ctk q8_0 -ctv q8_0`.
 
@@ -338,6 +338,8 @@ echo qwen4 | sudo tee /etc/llm-models/active
 sudo cp /etc/llm-models/qwen4.service /etc/systemd/system/llama-server.service
 sudo systemctl daemon-reload && sudo systemctl restart llama-server
 ```
+
+If the same model keeps running after a switch, look in `/etc/systemd/system/llama-server.service.d/`: a drop-in there with its own `ExecStart` overrides whatever you copy.
 
 Open WebUI needs no change: it talks to port 8090 whichever model is behind it. The dashboard (Step 7) reads `/etc/llm-models` and shows a model picker next to Send; picking one runs `sudo -n /usr/local/sbin/llm-switch <model>`, which is why `llm-switch` is in the dashboard's sudoers rule.
 
@@ -540,13 +542,13 @@ Then open `http://<server-ip>:3000`, ask a question that needs the web (for exam
 | Qwen4 fails with `unknown model architecture` | llama.cpp is too old for Qwen4; pull and rebuild (Step 3) |
 | Service fails with an unknown `--spec-type` option | llama.cpp is too old for MTP; pull and rebuild (see MTP section) |
 | `mtp-bench.sh` shows `accepted 0/0` | The MTP flags aren't in the service file, or the model has no `nextn` heads |
-| Server won't start with `-sm row` | Go back to `-sm layer` (the script does this for you) |
+| Server won't start with `-sm tensor` | It needs `-ctk f16 -ctv f16`. Otherwise go back to `-sm layer` (the script does this for you) |
 | Generation slow after moving from P100 | llama.cpp is still the `sm_60` build: check `grep CMAKE_CUDA_ARCHITECTURES ~/llama.cpp/build/CMakeCache.txt` says 70 (Step 3) |
 | Open WebUI log full of Ollama errors | Its default Ollama connection; turn it off in Connections |
 | SearXNG returns 403 | `json` missing from `search.formats` in `settings.yml` |
 | Dashboard chat returns 404 | `LLAMA_URL` not set in `/etc/llm-dashboard.env` |
 | Driver or CUDA changed after an update | Packages weren't held; re-run the `apt-mark hold` line from Step 1 |
 
-**Speed:** MTP is the biggest gain (20 to 34-44 tokens/s on the P100 build). Beyond that, with the default layer split the two cards take turns, so each pass runs at one card's memory bandwidth (900 GB/s on the V100). Row split lets both cards work on every layer at once, which needs fast links between them: worth trying on NVLink SXM2 boards (`--split row` in the script), rarely a win over plain PCIe. Check `nvidia-smi topo -p2p r` shows `OK` between the cards. Calling llama-server directly is also faster than going through Open WebUI.
+**Speed:** MTP is the biggest gain (20 to 34-44 tokens/s on the P100 build). Beyond that, with the default layer split the two cards take turns, so each pass runs at one card's memory bandwidth (900 GB/s on the V100). Tensor split lets both cards work on every layer at once, which needs a fast link between them: worth trying on NVLink SXM2 boards with 32 GB cards (`--split tensor` in the script). It is experimental in llama.cpp and only works with an unquantised KV cache (`f16`, about 4x the size of `q4_0`), so check the answers and lower `--ctx` if it runs out of memory. The older `row` split is deprecated. Check `nvidia-smi topo -p2p r` shows `OK` between the cards. Calling llama-server directly is also faster than going through Open WebUI.
 
 **Security:** keep llama-server and SearXNG on `127.0.0.1`, keep the API key in the root-only env files, and don't port-forward these services to the internet.

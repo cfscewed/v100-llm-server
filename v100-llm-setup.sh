@@ -43,7 +43,7 @@ Q4_MMPROJ="${Q4_MMPROJ:-mmproj-F16.gguf}"
 Q4_MTP_DRAFT="${Q4_MTP_DRAFT:-2}"                       # best on the P100 build was 2 for Qwen4
 KV_TYPE="${KV_TYPE:-}"                                  # empty = picked from VRAM (q4_0 or q8_0)
 CTX="${CTX:-131072}"
-SPLIT_MODE="${SPLIT_MODE:-layer}"                       # layer (default) or row; tensor if your build has it
+SPLIT_MODE="${SPLIT_MODE:-layer}"                       # layer (default), tensor (experimental, f16 KV only) or row (deprecated)
 LLAMA_DIR="${LLAMA_DIR:-$HOME/llama.cpp}"
 LLAMA_REPO="${LLAMA_REPO:-https://github.com/ggml-org/llama.cpp}"
 CUDA_ARCH=70                                            # Volta. Do not add 60: a P100 in the same box slows every token
@@ -75,7 +75,7 @@ Options:
   --qwen4-mtp-draft N  MTP tokens drafted per step for Qwen4 (default $Q4_MTP_DRAFT)
   --kv-type TYPE       KV cache type: q4_0, q8_0 or f16 (default: q4_0 on 16 GB, q8_0 on 32 GB)
   --ctx N              context length (default $CTX)
-  --split MODE         llama.cpp split mode across the cards: layer or row (default $SPLIT_MODE)
+  --split MODE         split across the cards: layer, tensor (experimental, needs f16 KV) or row (default $SPLIT_MODE)
   --mtp-draft N        MTP tokens drafted per step for Qwen 3.8 (default $MTP_DRAFT; tune with mtp-bench.sh --sweep)
   --no-mtp             run both models without MTP speculative decoding
   -h, --help           show this help
@@ -123,6 +123,10 @@ case "$MODELS" in qwen38|qwen4|both) ;; *) die "--models must be qwen38, qwen4 o
 want() { [ "$MODELS" = both ] || [ "$MODELS" = "$1" ]; }
 if [ -z "$DEFAULT_MODEL" ]; then if want qwen38; then DEFAULT_MODEL=qwen38; else DEFAULT_MODEL=qwen4; fi; fi
 want "$DEFAULT_MODEL" || die "--default $DEFAULT_MODEL is not in --models $MODELS"
+# upstream llama.cpp refuses a quantised KV cache in tensor mode
+if [ "$SPLIT_MODE" = tensor ]; then
+  case "$KV_TYPE" in ''|f16) ;; *) die "--split tensor needs an unquantised KV cache: use --kv-type f16 or leave --kv-type out" ;; esac
+fi
 
 # ---------------------------------------------------------------- preflight
 step "Checking the hardware"
@@ -145,7 +149,7 @@ sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
 ok "base packages"
 
 if ! nvidia-smi -L >/dev/null 2>&1; then
-  if dpkg -l | grep -q '^ii  nvidia-driver-580-server'; then
+  if dpkg -l | grep '^ii  nvidia-driver-580-server' >/dev/null; then
     die "The driver is installed but nvidia-smi fails. Reboot first. If it still fails, check that Above 4G Decoding is enabled in the BIOS."
   fi
   sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nvidia-driver-580-server >/dev/null
@@ -178,9 +182,14 @@ ok "${#HOLD[@]} NVIDIA/CUDA packages held (CUDA 13 cannot build for the V100)"
 # ---------------------------------------------------------------- VRAM profile
 MIN_MIB=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | sort -n | head -1 | tr -d ' ')
 if [ "${MIN_MIB:-0}" -ge 30000 ]; then
-  PROFILE="32 GB cards"; : "${MODEL_FILE:=Qwen3.8-27B-Q8_0.gguf}"; : "${Q4_QUANT:=UD-Q6_K_XL}"; : "${KV_TYPE:=q8_0}"
+  PROFILE="32 GB cards"; : "${MODEL_FILE:=Qwen3.8-27B-Q8_0.gguf}"; : "${Q4_QUANT:=UD-Q6_K_XL}"; [ "$SPLIT_MODE" = tensor ] && KV_TYPE=""; : "${KV_TYPE:=q8_0}"
 else
-  PROFILE="16 GB cards"; : "${MODEL_FILE:=Qwen3.8-27B-Q6_K.gguf}"; : "${Q4_QUANT:=UD-Q4_K_XL}"; : "${KV_TYPE:=q4_0}"
+  PROFILE="16 GB cards"; : "${MODEL_FILE:=Qwen3.8-27B-Q6_K.gguf}"; : "${Q4_QUANT:=UD-Q4_K_XL}"; [ "$SPLIT_MODE" = tensor ] && KV_TYPE=""; : "${KV_TYPE:=q4_0}"
+fi
+PROFILE_KV=$KV_TYPE                                     # used again if tensor split has to fall back to layer
+if [ "$SPLIT_MODE" = tensor ]; then
+  KV_TYPE=f16
+  [ "$PROFILE" = "32 GB cards" ] || warn "tensor split needs an f16 KV cache, about 4x the size of q4_0: add --ctx 32768 if a model runs out of memory"
 fi
 ok "profile: $PROFILE (smallest card ${MIN_MIB} MiB), KV $KV_TYPE, context $CTX"
 want qwen38 && ok "  Qwen 3.8: $MODEL_FILE"
@@ -188,8 +197,8 @@ want qwen4 && ok "  Qwen4:    $Q4_QUANT from $Q4_REPO"
 ok "  running after setup: $DEFAULT_MODEL"
 
 # NVLink (SXM2 boards) or PCIe peer-to-peer between the two cards
-if nvidia-smi nvlink -s 2>/dev/null | grep -q 'GB/s'; then
-  ok "NVLink active between the cards: row split (--split row) is worth a try"
+if nvidia-smi nvlink -s 2>/dev/null | grep 'GB/s' >/dev/null; then
+  ok "NVLink active between the cards: tensor split (--split tensor, experimental) is worth a try"
 else
   ok "no NVLink: cards talk over PCIe (fine with the default layer split)"
 fi
@@ -249,7 +258,9 @@ build_llama() {
   fi
 }
 [ -x "$LLAMA_DIR/build/bin/llama-server" ] || build_llama
-has_mtp() { "$LLAMA_DIR/build/bin/llama-server" --help 2>/dev/null | grep -q draft-mtp; }
+# read the whole help text first: "| grep -q" closes the pipe early, which pipefail reports as "not found"
+has_flag() { local h; h=$("$LLAMA_DIR/build/bin/llama-server" --help 2>/dev/null || true); grep -q -- "$1" <<<"$h"; }
+has_mtp() { has_flag draft-mtp; }
 if [ "$MTP_DRAFT" != 0 ] && ! has_mtp; then
   warn "this llama.cpp build has no MTP support; updating and rebuilding (about 15 minutes)"
   git -C "$LLAMA_DIR" pull -q
@@ -263,7 +274,23 @@ step "Step 4: download the models ($MODELS)"
 pipx ensurepath >/dev/null 2>&1 || true
 export PATH="$HOME/.local/bin:$PATH"
 command -v hf >/dev/null || pipx install -q 'huggingface_hub[cli]' >/dev/null
-mkdir -p "$MODEL_DIR"
+mkdir -p "$MODEL_DIR" "$Q4_DIR"
+# Every Qwen4 quant is two files: part 1 the weights, part 2 the n-gram (engram) table. llama.cpp
+# is given part 1 and finds part 2 beside it, so a half-finished download must not count as done.
+q4_find() { find "$Q4_DIR" -name "*-${1}[-.]*gguf" ! -name 'mmproj*' 2>/dev/null | sort | head -1; }
+q4_complete() {
+  local f n; f=$(q4_find "$1"); [ -n "$f" ] || return 1
+  case "$f" in *-00001-of-*.gguf) ;; *-of-*.gguf) return 1 ;; *) return 0 ;; esac
+  n=${f##*-of-}; n=$((10#${n%.gguf}))
+  [ "$(find "$(dirname "$f")" -maxdepth 1 -name "$(basename "${f%-00001-of-*}")-*-of-*.gguf" | wc -l)" -eq "$n" ]
+}
+# room for what is still to be downloaded (GB, with the vision projectors)
+NEED=0
+if want qwen38 && [ ! -s "$MODEL_DIR/$MODEL_FILE" ]; then case "$MODEL_FILE" in *Q8_0*) NEED=$((NEED+31)) ;; *) NEED=$((NEED+25)) ;; esac; fi
+if want qwen4 && ! q4_complete "$Q4_QUANT"; then case "$Q4_QUANT" in *Q6_K*) NEED=$((NEED+54)) ;; *Q8_*) NEED=$((NEED+64)) ;; *) NEED=$((NEED+38)) ;; esac; fi
+FREE=$(df -BG --output=avail "$MODEL_DIR" | tail -1 | tr -dc 0-9)
+[ "$NEED" -eq 0 ] || [ "$FREE" -ge $((NEED+5)) ] || die "The models need about $NEED GB and $MODEL_DIR has $FREE GB free. Free some space, or install one model with --models."
+[ "$NEED" -eq 0 ] || ok "about $NEED GB to download, $FREE GB free"
 if want qwen38; then
   [ -s "$MODEL_DIR/$MODEL_FILE" ] || hf download "$MODEL_REPO" --include "$MODEL_FILE" --local-dir "$MODEL_DIR"
   [ -s "$MODEL_DIR/$MMPROJ_FILE" ] || hf download "$MMPROJ_REPO" "$MMPROJ_FILE" --local-dir "$MODEL_DIR"
@@ -272,23 +299,19 @@ if want qwen38; then
   ok "Qwen 3.8: $(du -h "$MODEL_DIR/$MMPROJ_FILE" | cut -f1)  $MMPROJ_FILE"
 fi
 Q4_FILE=""
-q4_find() { find "$Q4_DIR" -name "*${1}*.gguf" ! -name 'mmproj*' 2>/dev/null | sort | head -1; }
 if want qwen4; then
-  mkdir -p "$Q4_DIR"
-  # Unsloth puts big quants in a folder per quant, split into -0000N-of-0000M parts; llama.cpp loads part 1
-  Q4_FILE=$(q4_find "$Q4_QUANT")
-  [ -n "$Q4_FILE" ] || hf download "$Q4_REPO" --include "*${Q4_QUANT}*" --local-dir "$Q4_DIR" || true
-  Q4_FILE=$(q4_find "$Q4_QUANT")
-  if [ -z "$Q4_FILE" ] && [ "$Q4_QUANT" != UD-Q4_K_XL ]; then
+  q4_complete "$Q4_QUANT" || hf download "$Q4_REPO" --include "*-${Q4_QUANT}[-.]*" --local-dir "$Q4_DIR" || true
+  if ! q4_complete "$Q4_QUANT" && [ -z "$(q4_find "$Q4_QUANT")" ] && [ "$Q4_QUANT" != UD-Q4_K_XL ]; then
     warn "$Q4_QUANT not found in $Q4_REPO; falling back to UD-Q4_K_XL"
     Q4_QUANT=UD-Q4_K_XL
-    hf download "$Q4_REPO" --include "*${Q4_QUANT}*" --local-dir "$Q4_DIR" || true
-    Q4_FILE=$(q4_find "$Q4_QUANT")
+    q4_complete "$Q4_QUANT" || hf download "$Q4_REPO" --include "*-${Q4_QUANT}[-.]*" --local-dir "$Q4_DIR" || true
   fi
+  Q4_FILE=$(q4_find "$Q4_QUANT")
   [ -n "$Q4_FILE" ] || die "No $Q4_QUANT file came down from $Q4_REPO. Check the repo and quant names on Hugging Face (--qwen4-repo, --qwen4-quant)."
+  q4_complete "$Q4_QUANT" || die "The $Q4_QUANT download is incomplete (Qwen4 needs every part). Run this script again to carry on."
   [ -s "$Q4_DIR/$Q4_MMPROJ" ] || hf download "$Q4_REPO" "$Q4_MMPROJ" --local-dir "$Q4_DIR" \
     || warn "no $Q4_MMPROJ in $Q4_REPO: Qwen4 will run without image input"
-  ok "Qwen4: $(du -ch "$(dirname "$Q4_FILE")"/*"${Q4_QUANT}"*.gguf | tail -1 | cut -f1)  ${Q4_FILE#"$MODEL_DIR"/}"
+  ok "Qwen4: $(du -ch "$(dirname "$Q4_FILE")"/*"-${Q4_QUANT}"[-.]*gguf | tail -1 | cut -f1)  ${Q4_FILE#"$MODEL_DIR"/}"
 fi
 
 # ---------------------------------------------------------------- Step 5: llama-server service
@@ -301,9 +324,22 @@ if ! sudo test -s /etc/llama-server.env; then
 fi
 sudo chmod 600 /etc/llama-server.env
 sudo mkdir -p /etc/llm-models
+# keep the unit files from an earlier install (they may have been tuned by hand)
+if compgen -G '/etc/llm-models/*.service' >/dev/null || [ -f /etc/systemd/system/llama-server.service ]; then
+  BK="/etc/llm-models/backup-$(date +%Y%m%d-%H%M%S)"
+  sudo mkdir -p "$BK"
+  for f in /etc/llm-models/*.service /etc/systemd/system/llama-server.service; do [ ! -f "$f" ] || sudo cp -p "$f" "$BK/"; done
+  ok "earlier unit files saved in $BK"
+fi
+# a drop-in with its own ExecStart wins over the unit file, so every "switch" would run the same model
+for f in /etc/systemd/system/llama-server.service.d/*.conf; do
+  if [ -f "$f" ] && sudo grep -qE '^ExecStart=.' "$f"; then
+    sudo mv "$f" "$f.disabled"
+    warn "$f overrode the model command; renamed it to $(basename "$f").disabled"
+  fi
+done
 MTP_qwen38=$MTP_DRAFT
 MTP_qwen4=$Q4_MTP_DRAFT
-has_flag() { "$LLAMA_DIR/build/bin/llama-server" --help 2>/dev/null | grep -q -- "$1"; }
 model_args() {   # the model-specific part of the command line
   local spec="" mtp mm="" ot=""
   if [ "$1" = qwen38 ]; then
@@ -322,8 +358,8 @@ model_args() {   # the model-specific part of the command line
     fi
     if [ -s "$Q4_DIR/$Q4_MMPROJ" ]; then mm="
   --mmproj ${Q4_DIR}/${Q4_MMPROJ} \\"; fi
-    # 16 GB cards: keep the per-layer token embeddings in system RAM to free VRAM for context
-    if [ "$PROFILE" = "16 GB cards" ]; then ot=" -ot per_layer_token_embd=CPU"; fi
+    # keep the big n-gram table (part 2 of the download) off the cards; its rows are read from disk as needed
+    ot=" -ot per_layer_token_embd=CPU"
     printf '%s' "-m ${Q4_FILE} \\${mm}
   -ngl 99 -sm ${SPLIT_MODE}${ot} -fa 1 -ctk ${KV_TYPE} -ctv ${KV_TYPE} \\
   -c ${CTX} -b 32768 -ub 2048 -np 1 --metrics \\
@@ -369,7 +405,7 @@ start_model() {
 bring_up() {   # start one model, falling back step by step until it answers
   local m=$1 mv="MTP_$1"
   start_model "$m" && return 0
-  if [ "$m" = qwen4 ] && sudo journalctl -u llama-server -n 80 --no-pager 2>/dev/null | grep -qiE 'unknown (model )?architecture|unknown pre-tokenizer'; then
+  if [ "$m" = qwen4 ] && sudo journalctl -u llama-server -n 80 --no-pager 2>/dev/null | grep -iE 'unknown (model )?architecture|unknown pre-tokenizer' >/dev/null; then
     warn "this llama.cpp is too old for Qwen4; updating and rebuilding (about 15 minutes)"
     git -C "$LLAMA_DIR" pull -q
     build_llama
@@ -377,7 +413,7 @@ bring_up() {   # start one model, falling back step by step until it answers
   fi
   if [ "$SPLIT_MODE" != layer ]; then
     warn "$m did not start with -sm $SPLIT_MODE; trying the default layer split"
-    SPLIT_MODE=layer
+    SPLIT_MODE=layer; KV_TYPE=$PROFILE_KV
     start_model "$m" && return 0
   fi
   [ "${!mv}" != 0 ] || die "$m did not come up. Look at: journalctl -u llama-server -n 50"
@@ -414,6 +450,8 @@ if [ $# -eq 0 ]; then
 fi
 [ -f "$M/$1.service" ] || { echo "no such model: $1 (run llm-switch to list them)"; exit 1; }
 [ "$(id -u)" -eq 0 ] || exec sudo "$0" "$@"
+over=$(grep -lE '^ExecStart=.' /etc/systemd/system/llama-server.service.d/*.conf 2>/dev/null || true)
+[ -z "$over" ] || { echo "not switching: $over sets its own ExecStart, which overrides every model. Remove that line first."; exit 1; }
 cp "$M/$1.service" /etc/systemd/system/llama-server.service
 echo "$1" > "$M/active"
 if [ -f /etc/llm-dashboard.env ]; then

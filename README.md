@@ -16,7 +16,7 @@ git clone https://github.com/cfscewed/v100-llm-server ~/v100-llm-server
 bash ~/v100-llm-server/v100-llm-setup.sh --dashboard
 ```
 
-The first run installs the NVIDIA driver and asks you to reboot. Run the same command again afterwards and it carries on. Both models together are about 47 GB to download on 16 GB cards (more with the bigger quants on 32 GB cards), and a model takes about 2 minutes to load each time it starts. The script load-tests both, then leaves Qwen 3.8 running.
+The first run installs the NVIDIA driver and asks you to reboot. Run the same command again afterwards and it carries on. Both models together are about 62 GB to download on 16 GB cards, or 83 GB with the bigger quants on 32 GB cards, and a model takes about 2 minutes to load each time it starts. The script load-tests both, then leaves Qwen 3.8 running.
 
 When it finishes, open `http://<server-ip>:3000` for Open WebUI and `http://<server-ip>:8080` for the dashboard.
 
@@ -26,16 +26,16 @@ When it finishes, open `http://<server-ip>:3000` for Open WebUI and `http://<ser
 | --- | --- | --- |
 | llama.cpp target | `sm_60` (Pascal) | `sm_70` (Volta: tensor cores for FP16 matrix maths and flash attention) |
 | Driver / CUDA | 580 / 12.9 | Same, and now **required**: 580 is the last driver branch for Volta, and CUDA 13 can't build for `sm_70`. Both are held against upgrades |
-| Memory bandwidth | 732 GB/s per card | 900 GB/s per card, so generation is roughly 20% faster at the same settings |
+| Memory bandwidth | 732 GB/s per card | 900 GB/s per card, so generation should be faster at the same settings (not measured yet) |
 | VRAM | 2x 16 GB | 2x 16 GB or 2x 32 GB; the script reads it and picks the model and KV cache |
 | Model (2x 16 GB) | Q6_K, q4_0 KV | Q6_K, q4_0 KV (unchanged) |
 | Model (2x 32 GB) | n/a | **Q8_0, q8_0 KV**: near-lossless weights and cache with room to spare |
 | Power limit | 175 W fixed | The card's own default (250 W PCIe, 300 W SXM2), or `--power` |
 | Power service | `p100-power` | `v100-power` (the script removes `p100-power` if it finds it) |
-| Card interconnect | PCIe only | PCIe, or NVLink on SXM2 adapter boards: `--split row` is worth trying there |
+| Card interconnect | PCIe only | PCIe, or NVLink on SXM2 adapter boards: `--split tensor` (experimental) is worth trying there |
 | Dashboard | separate `llm-dashboard` repo | built in: `dashboard/` folder, installed by `--dashboard` |
-
-| Models | Qwen 3.8 27B | Qwen 3.8 27B **and Qwen4 35B-A3B**, swapped with `llm-switch` |
+| llama.cpp source | A fork tuned for P100s, tensor split | Plain llama.cpp, layer split: the fork's tuning is for Pascal cards only |
+| Models | Qwen 3.8 27B and Qwen4 35B-A3B, swapped with `llm-switch` | The same two |
 
 Speed figures in this README come from the P100 build. Run `bash mtp-bench.sh --sweep 2 3 4` on your V100s to get your own numbers and the best MTP draft count; please share them so the tables can be updated.
 
@@ -45,10 +45,10 @@ Speed figures in this README come from the P100 build. Run `bash mtp-bench.sh --
 | --- | --- | --- |
 | Type | Dense: all 27B weights used for every token | Mixture of experts: about 3B of its 35B weights active per token |
 | Strength | Steadier on hard reasoning and long answers | Much faster generation; good for chat and code |
-| Quant, 2x 16 GB | Q6_K (`bartowski/Qwen3.8-27B-GGUF`) | UD-Q4_K_XL (`unsloth/Qwen4-35B-A3B-GGUF`) |
-| Quant, 2x 32 GB | Q8_0 | UD-Q6_K_XL (falls back to UD-Q4_K_XL if missing) |
+| Quant, 2x 16 GB | Q6_K, 23.9 GB (`bartowski/Qwen3.8-27B-GGUF`) | UD-Q4_K_XL, 36.2 GB (`unsloth/Qwen4-35B-A3B-GGUF`) |
+| Quant, 2x 32 GB | Q8_0, 29.1 GB | UD-Q6_K_XL, 52.2 GB |
 | MTP draft | 3 | 2 |
-| P100 build speed | 34 to 44 t/s with MTP | 46 t/s prose, 58 t/s code with MTP |
+| Speed on two **P100s** (not V100s) | 38 t/s prose with the P100 fork; 34 to 44 with layer split | 46 t/s prose, 58 t/s code with the P100 fork |
 
 Only one runs at a time; both use port 8090, so Open WebUI and the dashboard follow whichever is live.
 
@@ -64,7 +64,9 @@ llm-switch qwen38     # back to Qwen 3.8
 
 Each model's full command line is kept in `/etc/llm-models/qwen38.service` and `/etc/llm-models/qwen4.service`; `llm-switch` copies one over `llama-server.service`, restarts it, and updates the dashboard's model name. Install just one with `--models qwen38` or `--models qwen4`, and pick the one that runs after setup with `--default`.
 
-On 16 GB cards Qwen4 runs with `-ot per_layer_token_embd=CPU`, which keeps its per-layer token embeddings in system RAM to free VRAM for context, as on the P100 build.
+Each Qwen4 quant comes in two files, and both are needed. The second is an n-gram lookup table (11.5 GB with UD-Q4_K_XL, 21.8 GB with UD-Q6_K_XL). It stays off the cards, and llama.cpp reads its rows from disk as they are needed, so keep the models on an SSD.
+
+**Already installed from an earlier version?** Pull this repo and run the script again. It saves your current service files in `/etc/llm-models/backup-*` first.
 
 ## Options
 
@@ -86,7 +88,7 @@ bash v100-llm-setup.sh --dashboard --fans
 | `--qwen4-mtp-draft N` | MTP tokens drafted per step for Qwen4 (default `2`) |
 | `--kv-type TYPE` | KV cache type `q4_0`, `q8_0` or `f16` (default `q4_0` on 16 GB, `q8_0` on 32 GB) |
 | `--ctx N` | Context length (default `131072`) |
-| `--split MODE` | How the model is split across the cards: `layer` (default) or `row`. Falls back to `layer` if the server won't start |
+| `--split MODE` | How the model is split across the cards: `layer` (default), `tensor` or `row`. Tensor split is experimental and needs an unquantised KV cache, so the script switches to `f16`; that takes about 4x the space of `q4_0`, so add `--ctx 32768` on 16 GB cards. `row` is deprecated in llama.cpp. Falls back to `layer` if the server won't start |
 | `--mtp-draft N` | MTP tokens drafted per step for Qwen 3.8 (default `3`) |
 | `--no-mtp` | Run both models without MTP |
 | `-h`, `--help` | Show help |
@@ -140,7 +142,7 @@ bash mtp-bench.sh --sweep 2 3 4    # try several draft counts
 | Motherboard | Two slots that run at x8/x8 or better | e.g. a Z390 board that splits x16 to x8/x8 |
 | CPU | Any 4-thread CPU | The GPUs do the work |
 | RAM | 16 GB + 4 GB swap (32 GB for Q8_0) | Loading a 29 GB model with 16 GB RAM works but is slower |
-| Disk | 250 GB SSD | Both models take 47 to 60 GB |
+| Disk | 250 GB SSD | Both models take 62 GB (16 GB cards) or 83 GB (32 GB cards). Qwen4 reads its n-gram table from here while it runs |
 | PSU | 750 W 80+ Gold (850 W for SXM2 at 300 W) | Two cards at 250 W plus the system |
 | Power adapters | V100 PCIe: PCIe 8-pin to **EPS** 8-pin, like the P100 | SXM2 adapter boards vary: check the board's own plug |
 | Cooling | Case fans through the cards' heatsinks | Same as the P100; SXM2 heatsinks need strong, ducted airflow |
@@ -171,6 +173,8 @@ Log out and back in once so `docker` works without `sudo`.
 | `mtp-bench.sh` shows `accepted 0/0` | MTP is off: check `grep -o -- '--spec[^$]*' /etc/systemd/system/llama-server.service`, then re-run the setup script |
 | Out of memory at start | Re-run with `--ctx 65536`, or on 32 GB cards `--kv-type q4_0` |
 | Qwen4 fails with `unknown model architecture` | llama.cpp is too old for Qwen4. The script pulls and rebuilds once on its own; otherwise `git -C ~/llama.cpp pull` and re-run the script |
+| `llm-switch` refuses, or always runs the same model | A file in `/etc/systemd/system/llama-server.service.d/` sets its own `ExecStart`, which wins over every model. Remove that line |
+| `simultaneous use of SPLIT_MODE_TENSOR and KV cache quantization` | Tensor split needs `--kv-type f16`, or go back to `--split layer` |
 | `llm-switch` model never finishes loading | `journalctl -u llama-server -n 50`; switch back with `llm-switch qwen38` |
 | Build fails with undefined `ggml_vec_dot_*` | The script retries after deleting empty object files; if it still fails, see `~/llama.cpp/build.log` |
 | No model in Open WebUI | Admin Panel → Settings → Connections: add `http://127.0.0.1:8090/v1` with the API key |

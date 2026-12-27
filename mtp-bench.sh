@@ -41,10 +41,17 @@ bench() {
 
 restart() { sudo systemctl daemon-reload && sudo systemctl restart llama-server; }
 
-# set_spec N : N=0 removes the MTP flags, otherwise sets --spec-draft-n-max N
+# set_spec N : start from the saved service file; N=0 removes the MTP flags, otherwise set the draft count
+# (only the count changes, so --spec-draft-p-min and the draft cache flags stay as they were)
 set_spec() {
-  sudo sed -i -E 's/ --spec-type draft-mtp --spec-draft-n-max [0-9]+( --spec-draft-p-min [0-9.]+)?//' "$UNIT"
-  [ "$1" = 0 ] || sudo sed -i -E "s/(--api-key \\\$\{LLAMA_API_KEY\})/\1 --spec-type draft-mtp --spec-draft-n-max $1/" "$UNIT"
+  sudo cp "$BACKUP" "$UNIT"
+  if [ "$1" = 0 ]; then
+    sudo sed -i -E 's/ --spec-type draft-mtp --spec-draft-n-max [0-9]+( --spec-draft-p-min [0-9.]+)?//' "$UNIT"
+  elif grep -q -- '--spec-draft-n-max' "$UNIT"; then
+    sudo sed -i -E "s/--spec-draft-n-max [0-9]+/--spec-draft-n-max $1/" "$UNIT"
+  else
+    sudo sed -i -E "s/(--api-key \\\$\{LLAMA_API_KEY\})/\1 --spec-type draft-mtp --spec-draft-n-max $1/" "$UNIT"
+  fi
   restart
 }
 
